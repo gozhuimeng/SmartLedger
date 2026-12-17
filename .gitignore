@@ -1,0 +1,23 @@
+# Dependencies and build output
+node_modules/
+dist/
+target/
+*.log
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# IDE / OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local archive
+SmartLedger.zip
+
+# Internal design documents
+docs/
