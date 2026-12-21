@@ -145,8 +145,7 @@ public class LedgerTools {
 				.stream()
 				.map((bill) -> Map.<String, Object>of("id", bill.id(), "categoryId", bill.categoryId(), "categoryName",
 						bill.categoryName(), "type", bill.type(), "amount", bill.amount(), "billTime",
-						bill.billTime().toString(), "remark", bill.remark() == null ? "" : bill.remark(), "source",
-						bill.source()))
+						bill.billTime().toString(), "remark", bill.remark() == null ? "" : bill.remark()))
 				.toList();
 			return toJson(Map.of("total", result.total(), "records", records));
 		}
