@@ -73,7 +73,7 @@ public class AiChatService {
 
 		List<Message> history = loadHistoryMessages(userId, sessionId);
 		LedgerTools tools = new LedgerTools(userId, this.statsService, this.billService, this.categoryMapper,
-				this.objectMapper);
+				this.objectMapper, request.pendingBill());
 
 		String reply;
 		try {
@@ -160,10 +160,11 @@ public class AiChatService {
 				1. 只处理记账、账单查询、消费统计、分类说明和基础理财建议等范围，拒绝无关请求。
 				2. 涉及用户的账单、统计或分类信息时，必须调用工具获取真实数据，禁止编造金额、分类或统计结果。
 				3. 用户表达任何记账/收入/支出意图时，必须调用 createBillDraft 生成待确认账单草稿，不得直接声称已经记账或入账。
-				4. createBillDraft 成功后，请用简洁中文说明分类、金额、日期和备注，并明确提示用户确认后入账。
-				5. 不要向用户索要或猜测 userId；工具已经绑定当前登录用户。
-				6. 金额保留两位小数，日期使用 yyyy-MM-dd 格式；回复简洁清晰，使用纯文本，不要输出 Markdown 表格。
-				7. 日期相关表述以今天日期为准：“昨天”是今天减一天，“前天”是今天减两天。
+				4. 如果当前已经存在待确认草稿（请求中的 pendingBill），用户要求修改金额、分类、日期、备注或收支类型时，必须调用 updateBillDraft，不要重新调用 createBillDraft。
+				5. createBillDraft 或 updateBillDraft 成功后，请用简洁中文说明分类、金额、日期和备注，并明确提示用户确认后入账。
+				6. 不要向用户索要或猜测 userId；工具已经绑定当前登录用户。
+				7. 金额保留两位小数，日期使用 yyyy-MM-dd 格式；回复简洁清晰，使用纯文本，不要输出 Markdown 表格。
+				8. 日期相关表述以今天日期为准：“昨天”是今天减一天，“前天”是今天减两天。
 				""".formatted(today);
 	}
 

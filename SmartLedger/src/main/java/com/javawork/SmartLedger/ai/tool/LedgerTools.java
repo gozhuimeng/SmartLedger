@@ -51,12 +51,15 @@ public class LedgerTools {
 	private BillDraftResponse pendingBill;
 
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
-			CategoryMapper categoryMapper, ObjectMapper objectMapper) {
+			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft) {
 		this.userId = userId;
 		this.statsService = statsService;
 		this.billService = billService;
 		this.categoryMapper = categoryMapper;
 		this.objectMapper = objectMapper;
+		boolean validInitialDraft = initialDraft != null && initialDraft.categoryId() != null
+				&& initialDraft.type() != null && initialDraft.amount() != null && initialDraft.billTime() != null;
+		this.pendingBill = validInitialDraft ? initialDraft : null;
 	}
 
 	public BillDraftResponse getPendingBill() {
@@ -137,7 +140,7 @@ public class LedgerTools {
 	}
 
 	@Tool(name = "createBillDraft",
-			description = "根据用户的自然语言记账意图生成待确认账单草稿。只生成草稿，不写入数据库。用户表达记账/收入/支出意图时必须调用本工具，然后提示用户确认后再由用户确认入账。")
+			description = "根据用户的自然语言记账意图生成新的待确认账单草稿。只生成草稿，不写入数据库。用户表达记账/收入/支出意图时必须调用本工具，然后提示用户确认后再由用户确认入账。如果已有草稿需要修改，请使用 updateBillDraft。")
 	public String createBillDraft(
 			@ToolParam(description = "分类 id，可从 listCategories 的返回中选取", required = true) Long categoryId,
 			@ToolParam(description = "收支类型：1=支出，2=收入", required = true) Integer type,
@@ -179,6 +182,80 @@ public class LedgerTools {
 					category.getColor(), type, amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
 			this.pendingBill = draft;
 			return toJson(Map.of("success", true, "draft", draft));
+		}
+		catch (DateTimeParseException ex) {
+			return error("日期格式应为 yyyy-MM-dd");
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	@Tool(name = "updateBillDraft",
+			description = "修改当前待确认账单草稿的指定字段，未传入的字段保持不变。仅修改草稿，不写入数据库。已有草稿时用户要求改金额、分类、日期、备注或收支类型，必须调用本工具。")
+	public String updateBillDraft(
+			@ToolParam(description = "新的分类 id；不传则保持当前分类不变", required = false) Long categoryId,
+			@ToolParam(description = "新的收支类型：1=支出，2=收入；不传则保持不变，若仅修改分类会自动匹配分类类型",
+					required = false) Integer type,
+			@ToolParam(description = "新的金额，大于 0，最多两位小数；不传则保持不变", required = false) BigDecimal amount,
+			@ToolParam(description = "新的账单日期 yyyy-MM-dd；不传则保持不变", required = false) String billTime,
+			@ToolParam(description = "新的备注；不传则保持不变，可传空字符串清空备注", required = false) String remark) {
+		BillDraftResponse current = this.pendingBill;
+		if (current == null) {
+			return error("当前没有待确认的账单草稿，请先调用 createBillDraft 生成草稿");
+		}
+		try {
+			Long nextCategoryId = categoryId != null ? categoryId : current.categoryId();
+			Category category = this.categoryMapper.selectById(nextCategoryId);
+			if (category == null || (category.getUserId() != null && !category.getUserId().equals(this.userId))) {
+				return error("分类不存在或无权使用");
+			}
+
+			Integer nextType;
+			if (type != null) {
+				if (type != 1 && type != 2) {
+					return error("收支类型只能为 1 或 2");
+				}
+				if (categoryId == null && !category.getType().equals(type)) {
+					return error("修改收支类型时请同时指定对应分类");
+				}
+				if (!category.getType().equals(type)) {
+					return error("分类类型与收支类型不一致");
+				}
+				nextType = type;
+			}
+			else if (categoryId != null) {
+				nextType = category.getType();
+			}
+			else {
+				nextType = current.type();
+			}
+
+			BigDecimal nextAmount = amount != null ? amount : current.amount();
+			if (nextAmount.compareTo(new BigDecimal("0.01")) < 0) {
+				return error("金额必须大于 0");
+			}
+			if (nextAmount.stripTrailingZeros().scale() > 2) {
+				return error("金额最多保留两位小数");
+			}
+			if (nextAmount.compareTo(MAX_AMOUNT) > 0) {
+				return error("金额超出允许范围");
+			}
+
+			LocalDate nextDate = StringUtils.hasText(billTime) ? LocalDate.parse(billTime.trim()) : current.billTime();
+			String nextRemark = remark == null ? current.remark() : remark.trim();
+			if (nextRemark == null) {
+				nextRemark = "";
+			}
+			if (nextRemark.length() > 200) {
+				return error("备注最多 200 个字符");
+			}
+
+			BillDraftResponse updated = new BillDraftResponse(category.getId(), category.getName(), category.getIcon(),
+					category.getColor(), nextType, nextAmount.setScale(2, RoundingMode.HALF_UP), nextDate, nextRemark,
+					2);
+			this.pendingBill = updated;
+			return toJson(Map.of("success", true, "draft", updated));
 		}
 		catch (DateTimeParseException ex) {
 			return error("日期格式应为 yyyy-MM-dd");
