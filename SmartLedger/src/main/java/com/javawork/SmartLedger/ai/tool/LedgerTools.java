@@ -19,13 +19,13 @@ import org.springframework.util.StringUtils;
 import com.javawork.SmartLedger.common.BizException;
 import com.javawork.SmartLedger.common.PageResult;
 import com.javawork.SmartLedger.dto.BillQuery;
+import com.javawork.SmartLedger.dto.BillRequest;
 import com.javawork.SmartLedger.entity.Category;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.service.BillService;
 import com.javawork.SmartLedger.service.StatsService;
 import com.javawork.SmartLedger.vo.BillDraftResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
-import com.javawork.SmartLedger.vo.CategoryResponse;
 import com.javawork.SmartLedger.vo.CategoryStatItem;
 import com.javawork.SmartLedger.vo.StatsOverview;
 
@@ -50,6 +50,8 @@ public class LedgerTools {
 
 	private BillDraftResponse pendingBill;
 
+	private BillResponse savedBill;
+
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
 			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft) {
 		this.userId = userId;
@@ -66,17 +68,20 @@ public class LedgerTools {
 		return this.pendingBill;
 	}
 
+	public BillResponse getSavedBill() {
+		return this.savedBill;
+	}
+
 	@Tool(name = "listCategories",
-			description = "查询当前用户可用的收支分类列表（包含系统预置分类和用户自定义分类），包含 id、name、type（1=支出，2=收入）、icon、color。")
+			description = "查询当前用户可用的收支分类列表（包含系统预置分类和用户自定义分类），只返回 id、name、type（1=支出，2=收入）。")
 	public String listCategories() {
 		List<Category> categories = this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
 			.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, this.userId))
 			.orderByAsc(Category::getType)
 			.orderByAsc(Category::getSort)
 			.orderByAsc(Category::getId));
-		List<CategoryResponse> result = categories.stream()
-			.map((c) -> new CategoryResponse(c.getId(), c.getName(), c.getType(), c.getIcon(), c.getColor(),
-					c.getUserId() == null))
+		List<Map<String, Object>> result = categories.stream()
+			.map((c) -> Map.<String, Object>of("id", c.getId(), "name", c.getName(), "type", c.getType()))
 			.toList();
 		return toJson(Map.of("categories", result));
 	}
@@ -105,7 +110,11 @@ public class LedgerTools {
 			List<CategoryStatItem> items = this.statsService.categoryStats(this.userId, month, type);
 			String targetMonth = StringUtils.hasText(month) ? month.trim() : YearMonth.now(ZONE).toString();
 			int targetType = type == null ? 1 : type;
-			return toJson(Map.of("month", targetMonth, "type", targetType, "items", items));
+			List<Map<String, Object>> modelItems = items.stream()
+				.map((item) -> Map.<String, Object>of("categoryId", item.categoryId(), "name", item.name(), "amount",
+						item.amount(), "percent", item.percent()))
+				.toList();
+			return toJson(Map.of("month", targetMonth, "type", targetType, "items", modelItems));
 		}
 		catch (RuntimeException ex) {
 			return error(ex);
@@ -132,7 +141,14 @@ public class LedgerTools {
 			query.setPage(1);
 			query.setSize(size);
 			PageResult<BillResponse> result = this.billService.page(this.userId, query);
-			return toJson(Map.of("total", result.total(), "records", result.records()));
+			List<Map<String, Object>> records = result.records()
+				.stream()
+				.map((bill) -> Map.<String, Object>of("id", bill.id(), "categoryId", bill.categoryId(), "categoryName",
+						bill.categoryName(), "type", bill.type(), "amount", bill.amount(), "billTime",
+						bill.billTime().toString(), "remark", bill.remark() == null ? "" : bill.remark(), "source",
+						bill.source()))
+				.toList();
+			return toJson(Map.of("total", result.total(), "records", records));
 		}
 		catch (RuntimeException ex) {
 			return error(ex);
@@ -178,10 +194,10 @@ public class LedgerTools {
 				return error("分类类型与收支类型不一致");
 			}
 
-			BillDraftResponse draft = new BillDraftResponse(category.getId(), category.getName(), category.getIcon(),
-					category.getColor(), type, amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
+			BillDraftResponse draft = new BillDraftResponse(category.getId(), category.getName(), type,
+					amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
 			this.pendingBill = draft;
-			return toJson(Map.of("success", true, "draft", draft));
+			return toJson(Map.of("success", true, "draft", draftForModel(draft)));
 		}
 		catch (DateTimeParseException ex) {
 			return error("日期格式应为 yyyy-MM-dd");
@@ -251,11 +267,10 @@ public class LedgerTools {
 				return error("备注最多 200 个字符");
 			}
 
-			BillDraftResponse updated = new BillDraftResponse(category.getId(), category.getName(), category.getIcon(),
-					category.getColor(), nextType, nextAmount.setScale(2, RoundingMode.HALF_UP), nextDate, nextRemark,
-					2);
+			BillDraftResponse updated = new BillDraftResponse(category.getId(), category.getName(), nextType,
+					nextAmount.setScale(2, RoundingMode.HALF_UP), nextDate, nextRemark, 2);
 			this.pendingBill = updated;
-			return toJson(Map.of("success", true, "draft", updated));
+			return toJson(Map.of("success", true, "draft", draftForModel(updated)));
 		}
 		catch (DateTimeParseException ex) {
 			return error("日期格式应为 yyyy-MM-dd");
@@ -263,6 +278,38 @@ public class LedgerTools {
 		catch (RuntimeException ex) {
 			return error(ex);
 		}
+	}
+
+	@Tool(name = "confirmBillDraft",
+			description = "将当前待确认账单草稿保存为真实账单并写入数据库。只有在用户明确确认草稿（如“确认”“没问题”“就按这个记”）后才能调用；保存成功后会清空当前草稿。没有草稿或用户未确认时不得调用。")
+	public String confirmBillDraft() {
+		if (this.pendingBill == null) {
+			return error("当前没有待确认的账单草稿");
+		}
+		BillDraftResponse draft = this.pendingBill;
+		try {
+			BillRequest request = new BillRequest(draft.categoryId(), draft.type(), draft.amount(), draft.billTime(),
+					draft.remark(), 2);
+			BillResponse saved = this.billService.create(this.userId, request);
+			this.savedBill = saved;
+			this.pendingBill = null;
+			return toJson(Map.of("success", true, "message", "草稿已保存为账单", "bill", billForModel(saved)));
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	private Map<String, Object> draftForModel(BillDraftResponse draft) {
+		return Map.<String, Object>of("categoryId", draft.categoryId(), "categoryName", draft.categoryName(), "type",
+				draft.type(), "amount", draft.amount(), "billTime", draft.billTime().toString(), "remark",
+				draft.remark() == null ? "" : draft.remark());
+	}
+
+	private Map<String, Object> billForModel(BillResponse bill) {
+		return Map.<String, Object>of("id", bill.id(), "categoryId", bill.categoryId(), "categoryName",
+				bill.categoryName(), "type", bill.type(), "amount", bill.amount(), "billTime",
+				bill.billTime().toString(), "remark", bill.remark() == null ? "" : bill.remark());
 	}
 
 	private LocalDate parseDate(String value, String label) {

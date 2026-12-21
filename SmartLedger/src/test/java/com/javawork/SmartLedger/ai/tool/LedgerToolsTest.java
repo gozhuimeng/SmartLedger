@@ -80,6 +80,20 @@ class LedgerToolsTest {
 		assertThat(tools.updateBillDraft(null, null, null, "2026-12-20", "")).contains("\"success\":true");
 		assertThat(tools.getPendingBill().remark()).isEmpty();
 		assertThat(tools.getPendingBill().billTime()).isEqualTo(LocalDate.of(2026, 12, 20));
+
+		// 模型工具输出不含图标、颜色等仅用于前端展示的字段
+		assertThat(tools.listCategories()).doesNotContain("icon").doesNotContain("color").doesNotContain("preset");
+
+		// 用户确认后保存为真实账单，草稿清空，且不能重复保存
+		assertThat(tools.confirmBillDraft()).contains("\"success\":true");
+		assertThat(tools.getPendingBill()).isNull();
+		assertThat(tools.getSavedBill()).isNotNull();
+		assertThat(tools.getSavedBill().categoryName()).isEqualTo("工资");
+		assertThat(tools.getSavedBill().type()).isEqualTo(2);
+		assertThat(tools.getSavedBill().amount()).isEqualByComparingTo("30.00");
+		assertThat(tools.getSavedBill().source()).isEqualTo(2);
+		assertThat(tools.getSavedBill().remark()).isEmpty();
+		assertThat(tools.confirmBillDraft()).contains("\"success\":false");
 	}
 
 	private Category preset(String name, int type) {

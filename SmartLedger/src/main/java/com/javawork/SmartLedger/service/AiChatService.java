@@ -98,7 +98,7 @@ public class AiChatService {
 		String trimmedReply = reply.trim();
 		saveMessage(userId, sessionId, "user", userMessage);
 		saveMessage(userId, sessionId, "assistant", trimmedReply);
-		return new AiChatResponse(sessionId, trimmedReply, tools.getPendingBill());
+		return new AiChatResponse(sessionId, trimmedReply, tools.getPendingBill(), tools.getSavedBill());
 	}
 
 	public List<ChatMessageResponse> history(Long userId, String sessionId) {
@@ -162,9 +162,11 @@ public class AiChatService {
 				3. 用户表达任何记账/收入/支出意图时，必须调用 createBillDraft 生成待确认账单草稿，不得直接声称已经记账或入账。
 				4. 如果当前已经存在待确认草稿（请求中的 pendingBill），用户要求修改金额、分类、日期、备注或收支类型时，必须调用 updateBillDraft，不要重新调用 createBillDraft。
 				5. createBillDraft 或 updateBillDraft 成功后，请用简洁中文说明分类、金额、日期和备注，并明确提示用户确认后入账。
-				6. 不要向用户索要或猜测 userId；工具已经绑定当前登录用户。
-				7. 金额保留两位小数，日期使用 yyyy-MM-dd 格式；回复简洁清晰，使用纯文本，不要输出 Markdown 表格。
-				8. 日期相关表述以今天日期为准：“昨天”是今天减一天，“前天”是今天减两天。
+				6. 只有用户明确确认草稿（例如回复“确认”“没问题”“就按这个记”）时，才调用 confirmBillDraft 将草稿保存为真实账单；用户只是询问或修改时不得调用。保存成功后说明已经入账及记录内容，不得重复保存。
+				7. 如果用户要求取消草稿，请不要调用保存工具，并告知用户可以忽略或重新发起记账。
+				8. 不要向用户索要或猜测 userId；工具已经绑定当前登录用户。
+				9. 金额保留两位小数，日期使用 yyyy-MM-dd 格式；回复简洁清晰，使用纯文本，不要输出 Markdown 表格。
+				10. 日期相关表述以今天日期为准：“昨天”是今天减一天，“前天”是今天减两天。
 				""".formatted(today);
 	}
 
