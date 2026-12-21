@@ -15,7 +15,7 @@ SmartLedger 智能记账前端，基于 Vue 3 + TypeScript + Vite 8 + Element Pl
 
 ```bash
 npm install       # 安装依赖
-npm run dev       # 启动开发服务器（http://localhost:5173）
+npm run dev       # 启动开发服务器（http://localhost:5175，监听 0.0.0.0）
 npm run build     # 类型检查并构建生产包
 npm run preview   # 预览生产构建
 ```
