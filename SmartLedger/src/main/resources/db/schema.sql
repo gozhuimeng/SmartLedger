@@ -42,6 +42,21 @@ CREATE TABLE IF NOT EXISTS ai_chat_message (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS ai_chat_session (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    session_id VARCHAR(64) NOT NULL,
+    summary TEXT,
+    summarized_until_id BIGINT NOT NULL DEFAULT 0,
+    context_start_id BIGINT NOT NULL DEFAULT 0,
+    epoch INT NOT NULL DEFAULT 1,
+    compression_status VARCHAR(16) NOT NULL DEFAULT 'IDLE',
+    summary_updated_at DATETIME,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uk_ai_chat_session UNIQUE (user_id, session_id)
+);
+
 CREATE INDEX idx_bill_user_time ON bill (user_id, bill_time);
 CREATE INDEX idx_bill_user_category ON bill (user_id, category_id);
 CREATE INDEX idx_chat_user_session ON ai_chat_message (user_id, session_id, id);

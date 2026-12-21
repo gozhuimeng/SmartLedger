@@ -43,3 +43,9 @@ app:
     issuer: smart-ledger
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5175,http://127.0.0.1:5175}
+  ai:
+    context:
+      max-messages: ${AI_CONTEXT_MAX_MESSAGES:40}
+      max-chars: ${AI_CONTEXT_MAX_CHARS:16000}
+      keep-recent-messages: ${AI_CONTEXT_KEEP_RECENT_MESSAGES:8}
+      summary-max-chars: ${AI_CONTEXT_SUMMARY_MAX_CHARS:1200}
