@@ -1,0 +1,218 @@
+package com.javawork.SmartLedger.ai.tool;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.Map;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import tools.jackson.databind.ObjectMapper;
+
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.util.StringUtils;
+
+import com.javawork.SmartLedger.common.BizException;
+import com.javawork.SmartLedger.common.PageResult;
+import com.javawork.SmartLedger.dto.BillQuery;
+import com.javawork.SmartLedger.entity.Category;
+import com.javawork.SmartLedger.mapper.CategoryMapper;
+import com.javawork.SmartLedger.service.BillService;
+import com.javawork.SmartLedger.service.StatsService;
+import com.javawork.SmartLedger.vo.BillDraftResponse;
+import com.javawork.SmartLedger.vo.BillResponse;
+import com.javawork.SmartLedger.vo.CategoryResponse;
+import com.javawork.SmartLedger.vo.CategoryStatItem;
+import com.javawork.SmartLedger.vo.StatsOverview;
+
+/**
+ * 每次 AI 请求创建一个实例，userId 由后端登录态注入，模型无法通过参数访问其他用户数据。
+ */
+public class LedgerTools {
+
+	private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
+
+	private static final BigDecimal MAX_AMOUNT = new BigDecimal("9999999999.99");
+
+	private final Long userId;
+
+	private final StatsService statsService;
+
+	private final BillService billService;
+
+	private final CategoryMapper categoryMapper;
+
+	private final ObjectMapper objectMapper;
+
+	private BillDraftResponse pendingBill;
+
+	public LedgerTools(Long userId, StatsService statsService, BillService billService,
+			CategoryMapper categoryMapper, ObjectMapper objectMapper) {
+		this.userId = userId;
+		this.statsService = statsService;
+		this.billService = billService;
+		this.categoryMapper = categoryMapper;
+		this.objectMapper = objectMapper;
+	}
+
+	public BillDraftResponse getPendingBill() {
+		return this.pendingBill;
+	}
+
+	@Tool(name = "listCategories",
+			description = "查询当前用户可用的收支分类列表（包含系统预置分类和用户自定义分类），包含 id、name、type（1=支出，2=收入）、icon、color。")
+	public String listCategories() {
+		List<Category> categories = this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
+			.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, this.userId))
+			.orderByAsc(Category::getType)
+			.orderByAsc(Category::getSort)
+			.orderByAsc(Category::getId));
+		List<CategoryResponse> result = categories.stream()
+			.map((c) -> new CategoryResponse(c.getId(), c.getName(), c.getType(), c.getIcon(), c.getColor(),
+					c.getUserId() == null))
+			.toList();
+		return toJson(Map.of("categories", result));
+	}
+
+	@Tool(name = "getMonthlySummary",
+			description = "查询当前用户指定月份的收入、支出、结余和记账笔数。month 格式 yyyy-MM，不传时默认当前月。")
+	public String getMonthlySummary(
+			@ToolParam(description = "月份，格式 yyyy-MM，例如 2026-12；不传默认当前月", required = false) String month) {
+		try {
+			StatsOverview overview = this.statsService.overview(this.userId, month);
+			String targetMonth = StringUtils.hasText(month) ? month.trim() : YearMonth.now(ZONE).toString();
+			return toJson(Map.of("month", targetMonth, "income", overview.income(), "expense", overview.expense(),
+					"balance", overview.balance(), "count", overview.count()));
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	@Tool(name = "getCategoryStats",
+			description = "查询当前用户指定月份的分类收支占比。month 格式 yyyy-MM；type 为 1=支出、2=收入，不传默认支出。")
+	public String getCategoryStats(
+			@ToolParam(description = "月份，格式 yyyy-MM，例如 2026-12；不传默认当前月", required = false) String month,
+			@ToolParam(description = "收支类型：1=支出，2=收入；不传默认 1", required = false) Integer type) {
+		try {
+			List<CategoryStatItem> items = this.statsService.categoryStats(this.userId, month, type);
+			String targetMonth = StringUtils.hasText(month) ? month.trim() : YearMonth.now(ZONE).toString();
+			int targetType = type == null ? 1 : type;
+			return toJson(Map.of("month", targetMonth, "type", targetType, "items", items));
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	@Tool(name = "queryBills",
+			description = "分页查询当前用户的账单明细，可按日期范围、收支类型、分类或备注关键字筛选。limit 默认 5，最大 20。")
+	public String queryBills(
+			@ToolParam(description = "开始日期 yyyy-MM-dd，可为空", required = false) String startDate,
+			@ToolParam(description = "结束日期 yyyy-MM-dd，可为空", required = false) String endDate,
+			@ToolParam(description = "收支类型：1=支出，2=收入，可为空", required = false) Integer type,
+			@ToolParam(description = "分类 id，可为空", required = false) Long categoryId,
+			@ToolParam(description = "备注或分类关键字，可为空", required = false) String keyword,
+			@ToolParam(description = "最多返回条数，默认 5，最大 20", required = false) Integer limit) {
+		try {
+			BillQuery query = new BillQuery();
+			query.setType(type);
+			query.setCategoryId(categoryId);
+			query.setStartDate(parseDate(startDate, "开始日期"));
+			query.setEndDate(parseDate(endDate, "结束日期"));
+			query.setKeyword(keyword);
+			int size = limit == null ? 5 : Math.max(1, Math.min(20, limit));
+			query.setPage(1);
+			query.setSize(size);
+			PageResult<BillResponse> result = this.billService.page(this.userId, query);
+			return toJson(Map.of("total", result.total(), "records", result.records()));
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	@Tool(name = "createBillDraft",
+			description = "根据用户的自然语言记账意图生成待确认账单草稿。只生成草稿，不写入数据库。用户表达记账/收入/支出意图时必须调用本工具，然后提示用户确认后再由用户确认入账。")
+	public String createBillDraft(
+			@ToolParam(description = "分类 id，可从 listCategories 的返回中选取", required = true) Long categoryId,
+			@ToolParam(description = "收支类型：1=支出，2=收入", required = true) Integer type,
+			@ToolParam(description = "金额，大于 0，最多两位小数", required = true) BigDecimal amount,
+			@ToolParam(description = "账单日期 yyyy-MM-dd，不传默认今天", required = false) String billTime,
+			@ToolParam(description = "备注，可为空", required = false) String remark) {
+		try {
+			if (categoryId == null) {
+				return error("请选择分类");
+			}
+			if (type == null || (type != 1 && type != 2)) {
+				return error("收支类型只能为 1 或 2");
+			}
+			if (amount == null || amount.compareTo(new BigDecimal("0.01")) < 0) {
+				return error("金额必须大于 0");
+			}
+			if (amount.stripTrailingZeros().scale() > 2) {
+				return error("金额最多保留两位小数");
+			}
+			if (amount.compareTo(MAX_AMOUNT) > 0) {
+				return error("金额超出允许范围");
+			}
+			LocalDate date = StringUtils.hasText(billTime) ? LocalDate.parse(billTime.trim())
+					: LocalDate.now(ZONE);
+			String normalizedRemark = remark == null ? "" : remark.trim();
+			if (normalizedRemark.length() > 200) {
+				return error("备注最多 200 个字符");
+			}
+
+			Category category = this.categoryMapper.selectById(categoryId);
+			if (category == null || (category.getUserId() != null && !category.getUserId().equals(this.userId))) {
+				return error("分类不存在或无权使用");
+			}
+			if (!category.getType().equals(type)) {
+				return error("分类类型与收支类型不一致");
+			}
+
+			BillDraftResponse draft = new BillDraftResponse(category.getId(), category.getName(), category.getIcon(),
+					category.getColor(), type, amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
+			this.pendingBill = draft;
+			return toJson(Map.of("success", true, "draft", draft));
+		}
+		catch (DateTimeParseException ex) {
+			return error("日期格式应为 yyyy-MM-dd");
+		}
+		catch (RuntimeException ex) {
+			return error(ex);
+		}
+	}
+
+	private LocalDate parseDate(String value, String label) {
+		if (!StringUtils.hasText(value)) {
+			return null;
+		}
+		try {
+			return LocalDate.parse(value.trim());
+		}
+		catch (DateTimeParseException ex) {
+			throw new BizException(com.javawork.SmartLedger.common.ErrorCode.BAD_REQUEST,
+					label + "格式应为 yyyy-MM-dd");
+		}
+	}
+
+	private String error(RuntimeException ex) {
+		String message = ex instanceof BizException || ex instanceof DateTimeParseException ? ex.getMessage()
+				: "工具调用失败";
+		return toJson(Map.of("success", false, "error", message == null ? "请求参数错误" : message));
+	}
+
+	private String error(String message) {
+		return toJson(Map.of("success", false, "error", message));
+	}
+
+	private String toJson(Object value) {
+		return this.objectMapper.writeValueAsString(value);
+	}
+
+}

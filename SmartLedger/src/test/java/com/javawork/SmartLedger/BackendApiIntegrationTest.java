@@ -62,6 +62,10 @@ class BackendApiIntegrationTest {
 		this.mockMvc.perform(get("/api/auth/me").header("Authorization", "Bearer invalid-token"))
 			.andExpect(status().isUnauthorized())
 			.andExpect(jsonPath("$.code").value(401));
+
+		this.mockMvc.perform(get("/api/ai/chat/history").param("sessionId", "any"))
+			.andExpect(status().isUnauthorized())
+			.andExpect(jsonPath("$.code").value(401));
 	}
 
 	@Test
@@ -94,6 +98,19 @@ class BackendApiIntegrationTest {
 		this.mockMvc.perform(get("/api/auth/me").header("Authorization", bearer(aliceToken)))
 			.andExpect(status().isOk())
 			.andExpect(jsonPath("$.data.nickname").value("爱丽丝"));
+
+		// AI 接口参数校验与空会话历史（不触发真实 LLM 请求）
+		this.mockMvc
+			.perform(post("/api/ai/chat").header("Authorization", bearer(aliceToken))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"sessionId\":\"empty-session\",\"message\":\"  \"}"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value(400));
+		this.mockMvc
+			.perform(get("/api/ai/chat/history").header("Authorization", bearer(aliceToken))
+				.param("sessionId", "empty-session"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.data.length()").value(0));
 
 		// 分类：系统预置 + 自定义分类权限
 		MvcResult categoryResult = this.mockMvc.perform(get("/api/categories").header("Authorization", bearer(aliceToken)))

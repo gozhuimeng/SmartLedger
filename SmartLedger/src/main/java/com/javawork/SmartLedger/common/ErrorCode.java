@@ -7,7 +7,8 @@ public enum ErrorCode {
 	FORBIDDEN(403, "无权执行该操作"),
 	NOT_FOUND(404, "资源不存在"),
 	CONFLICT(409, "数据冲突"),
-	INTERNAL_ERROR(500, "服务器内部错误");
+	INTERNAL_ERROR(500, "服务器内部错误"),
+	SERVICE_UNAVAILABLE(503, "服务暂时不可用");
 
 	private final int code;
 

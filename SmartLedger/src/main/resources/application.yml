@@ -11,9 +11,13 @@ spring:
       max-request-size: 12MB
   ai:
     openai:
-      # 开发环境占位值，仅保证应用可启动；调用 AI 前请通过环境变量配置真实值
+      # API Key 不写入仓库，运行时通过 AI_API_KEY 环境变量注入
       api-key: ${AI_API_KEY:sk-placeholder-not-configured}
       base-url: ${AI_BASE_URL:https://api.openai.com}
+      chat:
+        model: ${AI_MODEL:deepseek-v4.1-flash}
+        temperature: ${AI_TEMPERATURE:0.3}
+        max-tokens: ${AI_MAX_TOKENS:1024}
 
 server:
   port: ${SERVER_PORT:8080}
