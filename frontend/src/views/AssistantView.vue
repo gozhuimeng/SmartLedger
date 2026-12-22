@@ -18,7 +18,7 @@ import {
 import { aiApi } from '@/api'
 import { useLedgerStore } from '@/stores/ledger'
 import { useUserStore } from '@/stores/user'
-import type { AiChatResponse, BillDraft, BillDraftInput } from '@/types'
+import type { AiChatResponse, AiProgressEvent, BillDraft, BillDraftInput } from '@/types'
 import { SOURCE_LABEL, formatClock, formatMoney } from '@/utils/format'
 
 interface ChatDraft extends BillDraft {
@@ -79,6 +79,13 @@ const sessionId = ref(loadSessionId())
 const historyLoading = ref(false)
 const input = ref('')
 const sending = ref(false)
+const assistantStage = ref<'analyzing' | 'tool' | 'finalizing' | string>('analyzing')
+const assistantStageText = ref('正在分析你的问题…')
+const assistantStageDetail = computed(() => {
+  if (assistantStage.value === 'tool') return '正在调用工具处理，请稍候…'
+  if (assistantStage.value === 'finalizing') return '已获取结果，正在整理回复内容…'
+  return '正在理解你的问题并决定下一步操作…'
+})
 const recording = ref(false)
 const recordingSeconds = ref(0)
 const transcribing = ref(false)
@@ -181,13 +188,19 @@ function toDraftPayload(draft: ChatDraft): BillDraftInput {
   }
 }
 
-async function requestChat(content: string): Promise<AiChatResponse> {
+async function requestChat(
+  content: string,
+  onStatus?: (event: AiProgressEvent) => void,
+): Promise<AiChatResponse> {
   const pending = activePendingDraft()
-  const response = await aiApi.chat({
-    sessionId: sessionId.value,
-    message: content,
-    pendingBill: pending ? toDraftPayload(pending) : null,
-  })
+  const response = await aiApi.chatStream(
+    {
+      sessionId: sessionId.value,
+      message: content,
+      pendingBill: pending ? toDraftPayload(pending) : null,
+    },
+    { onStatus },
+  )
   if (response.sessionId) sessionId.value = response.sessionId
   return response
 }
@@ -237,6 +250,8 @@ async function sendChatTurn(
 ): Promise<AiChatResponse | null> {
   if (sending.value) return null
   sending.value = true
+  assistantStage.value = 'analyzing'
+  assistantStageText.value = options.confirmExpected ? '正在确认并记录账单…' : '正在分析你的问题…'
   messages.value.push({
     id: uid('user'),
     role: 'user',
@@ -247,7 +262,14 @@ async function sendChatTurn(
   scrollToBottom()
 
   try {
-    const response = await requestChat(content)
+    const response = await requestChat(content, (event) => {
+      assistantStage.value = event.stage
+      if (event.stage === 'analyzing' && options.confirmExpected) {
+        assistantStageText.value = '正在确认并记录账单…'
+      } else {
+        assistantStageText.value = event.message
+      }
+    })
     appendAssistantMessage(response)
     if (options.confirmExpected) {
       if (response.savedBill) {
@@ -391,6 +413,7 @@ const callScripts = [
 const callActive = ref(false)
 const callPhase = ref<CallPhase>('listening')
 const callThinkingStage = ref<CallThinkingStage>('analyzing')
+const callThinkingText = ref('正在分析你的问题…')
 const callTurnIndex = ref(0)
 const callPartialText = ref('')
 const callAssistantText = ref('')
@@ -405,7 +428,6 @@ const devPanelOpen = ref(false)
 const devSelectedScript = ref(0)
 
 const callHistory = computed(() => messages.value.slice(callHistoryStart.value))
-const callThinkingLabel = computed(() => (callThinkingStage.value === 'analyzing' ? '正在分析…' : '正在记录…'))
 
 const canTriggerCall = computed(
   () => !callActive.value || (!callEngaged.value && callPhase.value === 'listening'),
@@ -533,7 +555,12 @@ function runCallTurn() {
 
 async function requestCallTurn(text: string) {
   try {
-    const response = await requestChat(text)
+    const response = await requestChat(text, (event) => {
+      if (!callActive.value) return
+      callThinkingStage.value = event.stage === 'tool' ? 'tool' : 'analyzing'
+      callThinkingText.value = event.message
+      scrollCallTranscript()
+    })
     if (!callActive.value) {
       appendAssistantMessage(response)
       scrollToBottom()
@@ -611,6 +638,7 @@ function handleCallUtterance(text: string) {
   callPartialText.value = ''
   callPhase.value = 'thinking'
   callThinkingStage.value = 'analyzing'
+  callThinkingText.value = '正在分析你的问题…'
   messages.value.push({
     id: uid('user'),
     role: 'user',
@@ -847,8 +875,12 @@ onBeforeUnmount(() => {
             <el-icon><MagicStick /></el-icon>
           </div>
           <div class="msg-content">
-            <div class="msg-bubble typing-bubble">
-              <span></span><span></span><span></span>
+            <div class="msg-bubble stage-bubble" :class="assistantStage" role="status" aria-live="polite">
+              <span class="stage-dots"><i></i><i></i><i></i></span>
+              <div class="stage-copy">
+                <strong>{{ assistantStageText }}</strong>
+                <small>{{ assistantStageDetail }}</small>
+              </div>
             </div>
           </div>
         </div>
@@ -919,7 +951,7 @@ onBeforeUnmount(() => {
 
         <div class="composer-hint">
           <span>Enter 发送 · Shift + Enter 换行</span>
-          <span>语音与播报为原型模拟交互</span>
+          <span>阶段进度实时更新 · 语音与播报暂为模拟</span>
         </div>
       </div>
       </template>
@@ -971,7 +1003,7 @@ onBeforeUnmount(() => {
 
           <div v-if="callPhase === 'thinking'" class="call-thinking" :class="callThinkingStage">
             <span class="thinking-dots"><i></i><i></i><i></i></span>
-            {{ callThinkingLabel }}
+            {{ callThinkingText }}
           </div>
 
           <div v-if="callAssistantText" class="call-line assistant">
@@ -1079,7 +1111,9 @@ onBeforeUnmount(() => {
 
       <section class="prototype-note">
         <strong>接入说明</strong>
-        <p>对话、工具调用、草稿确认与会话历史已接入后端；语音识别与语音播报暂为界面模拟。</p>
+        <p>
+          对话、工具调用、草稿确认与会话历史已接入后端，分析/工具阶段进度实时推送；回复正文目前为完成后一次性返回，语音识别与播报暂为界面模拟。
+        </p>
       </section>
     </aside>
 
@@ -1485,27 +1519,78 @@ onBeforeUnmount(() => {
   margin-left: 0;
 }
 
-.typing-bubble {
+.stage-bubble {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 14px 16px;
+  gap: 12px;
+  min-width: min(280px, 100%);
+  padding: 13px 15px;
+  border-color: #dbe6ff;
+  background: linear-gradient(135deg, #ffffff 0%, #f4f8ff 100%);
 }
 
-.typing-bubble span {
+.stage-bubble.tool {
+  border-color: #cfe0ff;
+  background: linear-gradient(135deg, #ffffff 0%, #eef4ff 100%);
+}
+
+.stage-bubble.finalizing {
+  border-color: #d4f0df;
+  background: linear-gradient(135deg, #ffffff 0%, #f1fbf5 100%);
+}
+
+.stage-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border-radius: 99px;
+  background: #eaf1ff;
+}
+
+.stage-dots i {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: #3b6ef6;
   animation: typing 1.2s infinite ease-in-out;
 }
 
-.typing-bubble span:nth-child(2) {
+.stage-dots i:nth-child(2) {
   animation-delay: 0.15s;
 }
 
-.typing-bubble span:nth-child(3) {
+.stage-dots i:nth-child(3) {
   animation-delay: 0.3s;
+}
+
+.stage-bubble.finalizing .stage-dots {
+  background: #e6f8ee;
+}
+
+.stage-bubble.finalizing .stage-dots i {
+  background: #16a34a;
+}
+
+.stage-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.stage-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #263c63;
+  line-height: 1.4;
+}
+
+.stage-copy small {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #8292ab;
 }
 
 @keyframes typing {

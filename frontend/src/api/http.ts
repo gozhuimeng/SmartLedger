@@ -36,7 +36,12 @@ function isAuthRequest(url?: string): boolean {
   return Boolean(url && /\/auth\/(login|register)$/.test(url))
 }
 
-function handleUnauthorized(): void {
+export function apiUrl(path: string): string {
+  const base = String(import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/+$/, '')
+  return `${base}/${path.replace(/^\/+/, '')}`
+}
+
+export function handleUnauthorized(): void {
   clearAuthStorage()
   const path = `${window.location.pathname}${window.location.search}`
   if (window.location.pathname === '/login') return

@@ -20,4 +20,15 @@ public class AiContextConfig {
 		return executor;
 	}
 
+	@Bean(name = "aiChatExecutor")
+	public ThreadPoolTaskExecutor aiChatExecutor() {
+		ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+		executor.setCorePoolSize(4);
+		executor.setMaxPoolSize(8);
+		executor.setQueueCapacity(50);
+		executor.setThreadNamePrefix("ai-chat-");
+		executor.initialize();
+		return executor;
+	}
+
 }

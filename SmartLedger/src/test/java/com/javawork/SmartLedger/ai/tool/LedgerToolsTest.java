@@ -2,6 +2,8 @@ package com.javawork.SmartLedger.ai.tool;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import org.junit.jupiter.api.Test;
@@ -15,6 +17,7 @@ import com.javawork.SmartLedger.entity.Category;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.service.BillService;
 import com.javawork.SmartLedger.service.StatsService;
+import com.javawork.SmartLedger.vo.AiProgressEvent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -39,8 +42,9 @@ class LedgerToolsTest {
 		Category food = preset("餐饮", 1);
 		Category transport = preset("交通", 1);
 		Category salary = preset("工资", 2);
+		List<AiProgressEvent> progressEvents = new ArrayList<>();
 		LedgerTools tools = new LedgerTools(999L, this.statsService, this.billService, this.categoryMapper,
-				this.objectMapper, null);
+				this.objectMapper, null, progressEvents::add);
 
 		// 没有草稿时不能修改
 		assertThat(tools.updateBillDraft(null, null, new BigDecimal("30"), null, null))
@@ -94,6 +98,8 @@ class LedgerToolsTest {
 		assertThat(tools.getSavedBill().source()).isEqualTo(2);
 		assertThat(tools.getSavedBill().remark()).isEmpty();
 		assertThat(tools.confirmBillDraft()).contains("\"success\":false");
+		assertThat(progressEvents).extracting(AiProgressEvent::message)
+			.contains("正在记录账单草稿…", "正在修改账单草稿…", "正在保存账单…");
 	}
 
 	private Category preset(String name, int type) {

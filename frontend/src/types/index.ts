@@ -122,6 +122,11 @@ export interface AiChatRequest {
   pendingBill?: BillDraftInput | null
 }
 
+export interface AiProgressEvent {
+  stage: 'analyzing' | 'tool' | 'finalizing' | string
+  message: string
+}
+
 export interface AiChatResponse {
   sessionId: string
   reply: string

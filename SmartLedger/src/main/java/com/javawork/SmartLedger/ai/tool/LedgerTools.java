@@ -8,6 +8,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import tools.jackson.databind.ObjectMapper;
@@ -26,6 +27,7 @@ import com.javawork.SmartLedger.service.StatsService;
 import com.javawork.SmartLedger.vo.BillDraftResponse;
 import com.javawork.SmartLedger.vo.BillPageResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
+import com.javawork.SmartLedger.vo.AiProgressEvent;
 import com.javawork.SmartLedger.vo.CategoryStatItem;
 import com.javawork.SmartLedger.vo.StatsOverview;
 
@@ -48,20 +50,41 @@ public class LedgerTools {
 
 	private final ObjectMapper objectMapper;
 
+	private final Consumer<AiProgressEvent> progressListener;
+
 	private BillDraftResponse pendingBill;
 
 	private BillResponse savedBill;
 
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
 			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft) {
+		this(userId, statsService, billService, categoryMapper, objectMapper, initialDraft, null);
+	}
+
+	public LedgerTools(Long userId, StatsService statsService, BillService billService,
+			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft,
+			Consumer<AiProgressEvent> progressListener) {
 		this.userId = userId;
 		this.statsService = statsService;
 		this.billService = billService;
 		this.categoryMapper = categoryMapper;
 		this.objectMapper = objectMapper;
+		this.progressListener = progressListener;
 		boolean validInitialDraft = initialDraft != null && initialDraft.categoryId() != null
 				&& initialDraft.type() != null && initialDraft.amount() != null && initialDraft.billTime() != null;
 		this.pendingBill = validInitialDraft ? initialDraft : null;
+	}
+
+	private void reportProgress(String message) {
+		if (this.progressListener == null) {
+			return;
+		}
+		try {
+			this.progressListener.accept(new AiProgressEvent("tool", message));
+		}
+		catch (RuntimeException ignored) {
+			// 进度推送失败不能影响正常工具调用
+		}
 	}
 
 	public BillDraftResponse getPendingBill() {
@@ -75,6 +98,7 @@ public class LedgerTools {
 	@Tool(name = "listCategories",
 			description = "查询当前用户可用的收支分类列表（包含系统预置分类和用户自定义分类），只返回 id、name、type（1=支出，2=收入）。")
 	public String listCategories() {
+		reportProgress("正在查询分类信息…");
 		List<Category> categories = this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
 			.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, this.userId))
 			.orderByAsc(Category::getType)
@@ -90,6 +114,7 @@ public class LedgerTools {
 			description = "查询当前用户指定月份的收入、支出、结余和记账笔数。month 格式 yyyy-MM，不传时默认当前月。")
 	public String getMonthlySummary(
 			@ToolParam(description = "月份，格式 yyyy-MM，例如 2026-12；不传默认当前月", required = false) String month) {
+		reportProgress("正在查询月度收支…");
 		try {
 			StatsOverview overview = this.statsService.overview(this.userId, month);
 			String targetMonth = StringUtils.hasText(month) ? month.trim() : YearMonth.now(ZONE).toString();
@@ -106,6 +131,7 @@ public class LedgerTools {
 	public String getCategoryStats(
 			@ToolParam(description = "月份，格式 yyyy-MM，例如 2026-12；不传默认当前月", required = false) String month,
 			@ToolParam(description = "收支类型：1=支出，2=收入；不传默认 1", required = false) Integer type) {
+		reportProgress("正在统计分类消费…");
 		try {
 			List<CategoryStatItem> items = this.statsService.categoryStats(this.userId, month, type);
 			String targetMonth = StringUtils.hasText(month) ? month.trim() : YearMonth.now(ZONE).toString();
@@ -130,6 +156,7 @@ public class LedgerTools {
 			@ToolParam(description = "分类 id，可为空", required = false) Long categoryId,
 			@ToolParam(description = "备注或分类关键字，可为空", required = false) String keyword,
 			@ToolParam(description = "最多返回条数，默认 5，最大 20", required = false) Integer limit) {
+		reportProgress("正在查询账单明细…");
 		try {
 			BillQuery query = new BillQuery();
 			query.setType(type);
@@ -162,6 +189,7 @@ public class LedgerTools {
 			@ToolParam(description = "金额，大于 0，最多两位小数", required = true) BigDecimal amount,
 			@ToolParam(description = "账单日期 yyyy-MM-dd，不传默认今天", required = false) String billTime,
 			@ToolParam(description = "备注，可为空", required = false) String remark) {
+		reportProgress("正在记录账单草稿…");
 		try {
 			if (categoryId == null) {
 				return error("请选择分类");
@@ -215,6 +243,7 @@ public class LedgerTools {
 			@ToolParam(description = "新的金额，大于 0，最多两位小数；不传则保持不变", required = false) BigDecimal amount,
 			@ToolParam(description = "新的账单日期 yyyy-MM-dd；不传则保持不变", required = false) String billTime,
 			@ToolParam(description = "新的备注；不传则保持不变，可传空字符串清空备注", required = false) String remark) {
+		reportProgress("正在修改账单草稿…");
 		BillDraftResponse current = this.pendingBill;
 		if (current == null) {
 			return error("当前没有待确认的账单草稿，请先调用 createBillDraft 生成草稿");
@@ -282,6 +311,7 @@ public class LedgerTools {
 	@Tool(name = "confirmBillDraft",
 			description = "将当前待确认账单草稿保存为真实账单并写入数据库。只有在用户明确确认草稿（如“确认”“没问题”“就按这个记”）后才能调用；保存成功后会清空当前草稿。没有草稿或用户未确认时不得调用。")
 	public String confirmBillDraft() {
+		reportProgress("正在保存账单…");
 		if (this.pendingBill == null) {
 			return error("当前没有待确认的账单草稿");
 		}

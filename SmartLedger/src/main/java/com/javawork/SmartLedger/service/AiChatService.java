@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import org.slf4j.Logger;
@@ -24,6 +25,7 @@ import com.javawork.SmartLedger.entity.AiChatSession;
 import com.javawork.SmartLedger.mapper.AiChatMessageMapper;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.vo.AiChatResponse;
+import com.javawork.SmartLedger.vo.AiProgressEvent;
 import com.javawork.SmartLedger.vo.ChatMessageResponse;
 
 @Service
@@ -55,6 +57,11 @@ public class AiChatService {
 	}
 
 	public AiChatResponse chat(Long userId, AiChatRequest request) {
+		return chat(userId, request, (event) -> {
+		});
+	}
+
+	public AiChatResponse chat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener) {
 		String sessionId = StringUtils.hasText(request.sessionId()) ? request.sessionId().trim()
 				: UUID.randomUUID().toString();
 		String userMessage = request.message().trim();
@@ -62,6 +69,7 @@ public class AiChatService {
 		ReentrantLock sessionLock = this.contextService.lockFor(userId, sessionId);
 		sessionLock.lock();
 		try {
+			notifyProgress(progressListener, "analyzing", "正在分析你的问题…");
 			// 如果上一轮结束后触发了静默压缩，先等待压缩完成再读取最新摘要与消息区间
 			this.contextService.awaitPendingCompaction(userId, sessionId);
 			AiChatSession session = this.contextService.getOrCreateSession(userId, sessionId);
@@ -73,7 +81,8 @@ public class AiChatService {
 					userMessage);
 
 			LedgerTools tools = new LedgerTools(userId, this.statsService, this.billService, this.categoryMapper,
-					this.objectMapper, request.pendingBill());
+					this.objectMapper, request.pendingBill(),
+					(event) -> notifyProgress(progressListener, event.stage(), event.message()));
 
 			String reply;
 			try {
@@ -89,6 +98,7 @@ public class AiChatService {
 				throw new BizException(ErrorCode.SERVICE_UNAVAILABLE, "AI 服务未返回有效内容");
 			}
 
+			notifyProgress(progressListener, "finalizing", "正在整理回答…");
 			String trimmedReply = reply.trim();
 			AiChatMessage savedUser = saveMessage(userId, sessionId, "user", userMessage);
 			AiChatMessage savedAssistant = saveMessage(userId, sessionId, "assistant", trimmedReply);
@@ -117,6 +127,18 @@ public class AiChatService {
 		return rows.stream()
 			.map((row) -> new ChatMessageResponse(row.getId(), row.getRole(), row.getContent(), row.getCreatedAt()))
 			.toList();
+	}
+
+	private void notifyProgress(Consumer<AiProgressEvent> listener, String stage, String message) {
+		if (listener == null) {
+			return;
+		}
+		try {
+			listener.accept(new AiProgressEvent(stage, message));
+		}
+		catch (RuntimeException ignored) {
+			// 进度提示失败不能中断正常对话
+		}
 	}
 
 	private AiChatMessage saveMessage(Long userId, String sessionId, String role, String content) {

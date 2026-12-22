@@ -1,7 +1,10 @@
-import { request } from './http'
+import { ApiError, apiUrl, handleUnauthorized, request } from './http'
+import { tokenStorage } from '@/utils/storage'
 import type {
   AiChatRequest,
   AiChatResponse,
+  AiProgressEvent,
+  ApiResult,
   AuthResponse,
   Bill,
   BillInput,
@@ -126,6 +129,10 @@ export const statsApi = {
   },
 }
 
+export interface AiChatStreamHandlers {
+  onStatus?: (event: AiProgressEvent) => void
+}
+
 export const aiApi = {
   chat(payload: AiChatRequest): Promise<AiChatResponse> {
     return request<AiChatResponse>({
@@ -134,6 +141,107 @@ export const aiApi = {
       timeout: 120000,
       data: payload,
     })
+  },
+
+  async chatStream(payload: AiChatRequest, handlers: AiChatStreamHandlers = {}): Promise<AiChatResponse> {
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), 120000)
+    try {
+      const token = tokenStorage.get()
+      const response = await fetch(apiUrl('/ai/chat/stream'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      })
+
+      if (!response.ok) {
+        let message = 'AI 服务暂时不可用，请稍后重试'
+        let code = response.status
+        try {
+          const body = (await response.json()) as ApiResult<unknown>
+          if (body?.message) message = body.message
+          if (typeof body?.code === 'number') code = body.code
+        } catch {
+          // 非 JSON 错误响应时使用默认提示
+        }
+        if (response.status === 401 && token) handleUnauthorized()
+        throw new ApiError(message, code)
+      }
+      if (!response.body) {
+        throw new ApiError('当前浏览器不支持流式响应', 500)
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+      let finalResponse: AiChatResponse | null = null
+
+      const handleEvent = (rawEvent: string) => {
+        let eventName = 'message'
+        const dataLines: string[] = []
+        for (const line of rawEvent.split('\n')) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim()
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart())
+          }
+        }
+        if (!dataLines.length) return
+
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(dataLines.join('\n'))
+        } catch {
+          return
+        }
+
+        if (eventName === 'status') {
+          const event = parsed as AiProgressEvent
+          if (event?.message) handlers.onStatus?.(event)
+        } else if (eventName === 'done') {
+          const result = parsed as ApiResult<AiChatResponse>
+          if (result.code !== 0) {
+            throw new ApiError(result.message || 'AI 服务返回错误', result.code)
+          }
+          finalResponse = result.data
+        } else if (eventName === 'error') {
+          const result = parsed as ApiResult<unknown>
+          throw new ApiError(result.message || 'AI 服务暂时不可用，请稍后重试', result.code ?? 503)
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+        let boundary = buffer.indexOf('\n\n')
+        while (boundary !== -1) {
+          const rawEvent = buffer.slice(0, boundary)
+          buffer = buffer.slice(boundary + 2)
+          handleEvent(rawEvent)
+          boundary = buffer.indexOf('\n\n')
+        }
+      }
+      buffer += decoder.decode().replace(/\r\n/g, '\n')
+      if (buffer.trim()) handleEvent(buffer)
+
+      if (!finalResponse) {
+        throw new ApiError('AI 服务未返回完整结果，请稍后重试', 503)
+      }
+      return finalResponse
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new ApiError('请求超时，请稍后重试', -1)
+      }
+      throw new ApiError('无法连接后端服务，请确认服务已启动', -1)
+    } finally {
+      window.clearTimeout(timeout)
+    }
   },
 
   history(sessionId: string): Promise<ChatHistoryMessage[]> {
