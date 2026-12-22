@@ -16,6 +16,7 @@ import org.springframework.test.context.ActiveProfiles;
 import com.javawork.SmartLedger.entity.Category;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.service.BillService;
+import com.javawork.SmartLedger.service.CategoryService;
 import com.javawork.SmartLedger.service.StatsService;
 import com.javawork.SmartLedger.vo.AiProgressEvent;
 
@@ -35,10 +36,14 @@ class LedgerToolsTest {
 	private CategoryMapper categoryMapper;
 
 	@Autowired
+	private CategoryService categoryService;
+
+	@Autowired
 	private ObjectMapper objectMapper;
 
 	@Test
 	void createAndUpdateBillDraft() {
+		this.categoryService.provisionPresetCategories(999L);
 		Category food = preset("餐饮", 1);
 		Category transport = preset("交通", 1);
 		Category salary = preset("工资", 2);
@@ -104,7 +109,7 @@ class LedgerToolsTest {
 
 	private Category preset(String name, int type) {
 		Category category = this.categoryMapper
-			.selectOne(new LambdaQueryWrapper<Category>().isNull(Category::getUserId)
+			.selectOne(new LambdaQueryWrapper<Category>().eq(Category::getUserId, 999L)
 				.eq(Category::getName, name)
 				.eq(Category::getType, type));
 		assertThat(category).isNotNull();

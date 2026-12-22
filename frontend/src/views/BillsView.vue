@@ -232,12 +232,38 @@ async function handleDelete(bill: Bill) {
   }
 }
 
+function applyRouteFilters() {
+  const query = route.query
+  if (query.type === '1' || query.type === '2') {
+    typeFilter.value = Number(query.type) as TxType
+  }
+  if (typeof query.categoryId === 'string') {
+    const categoryId = Number(query.categoryId)
+    if (Number.isInteger(categoryId) && categoryId > 0) {
+      categoryFilter.value = categoryId
+    }
+  }
+  if (typeof query.keyword === 'string' && query.keyword.trim()) {
+    keyword.value = query.keyword.trim()
+  }
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/
+  if (
+    typeof query.startDate === 'string' &&
+    typeof query.endDate === 'string' &&
+    datePattern.test(query.startDate) &&
+    datePattern.test(query.endDate)
+  ) {
+    dateRange.value = [query.startDate, query.endDate]
+  }
+}
+
 onMounted(async () => {
   try {
     await ledger.fetchCategories(true)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '加载分类失败')
   }
+  applyRouteFilters()
   await loadBills()
   if (route.query.action === 'create') openCreate()
 })

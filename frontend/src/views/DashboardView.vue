@@ -17,7 +17,7 @@ import {
 
 import { billApi, statsApi } from '@/api'
 import { useUserStore } from '@/stores/user'
-import type { Bill, StatsOverview } from '@/types'
+import type { Bill, StatsOverview, TxType } from '@/types'
 import {
   addMonths,
   formatMoney,
@@ -185,6 +185,54 @@ function goPrompt(prompt: string) {
   router.push({ path: '/assistant', query: { q: prompt } })
 }
 
+function goCategoryBills(categoryId: number) {
+  const range = monthRange(selectedMonth.value)
+  router.push({
+    path: '/bills',
+    query: {
+      type: '1',
+      categoryId: String(categoryId),
+      startDate: range.start,
+      endDate: range.end,
+    },
+  })
+}
+
+function handleDonutClick(event: MouseEvent) {
+  handleDonutHover(event)
+  if (activeCategoryId.value !== null) {
+    goCategoryBills(activeCategoryId.value)
+  }
+}
+
+function goMonthBills(monthKey: string) {
+  const range = monthRange(monthKey)
+  router.push({
+    path: '/bills',
+    query: { startDate: range.start, endDate: range.end },
+  })
+}
+
+function goTrendTypeBills(monthKey: string, type: TxType) {
+  const range = monthRange(monthKey)
+  router.push({
+    path: '/bills',
+    query: { type: String(type), startDate: range.start, endDate: range.end },
+  })
+}
+
+function goRecentBill(bill: Bill) {
+  router.push({
+    path: '/bills',
+    query: {
+      type: String(bill.type),
+      categoryId: String(bill.categoryId),
+      startDate: bill.billTime,
+      endDate: bill.billTime,
+    },
+  })
+}
+
 function typeText(type: number): string {
   return type === 1 ? '支出' : '收入'
 }
@@ -299,7 +347,7 @@ onMounted(() => {
           <div class="card-heading">
             <div>
               <h3>支出分类</h3>
-              <p>{{ selectedMonthLabel }} 支出构成</p>
+              <p>{{ selectedMonthLabel }} 支出构成 · 点击分类查看账单</p>
             </div>
             <el-tag effect="plain" round size="small">共 {{ categoryStats.length }} 类</el-tag>
           </div>
@@ -311,8 +359,13 @@ onMounted(() => {
               class="donut"
               :class="{ 'has-active': activeCategory }"
               :style="donutStyle"
+              role="button"
+              tabindex="0"
+              aria-label="查看支出分类账单"
               @mousemove="handleDonutHover"
               @mouseleave="clearActiveCategory"
+              @click="handleDonutClick"
+              @keydown.enter="activeCategory && goCategoryBills(activeCategory.id)"
             >
               <div class="donut-hole">
                 <template v-if="activeCategory">
@@ -329,13 +382,15 @@ onMounted(() => {
           </div>
 
           <div class="category-legend">
-            <div
+            <button
               v-for="item in categoryStats"
               :key="item.id"
+              type="button"
               class="legend-item"
               :class="{ active: activeCategoryId === item.id }"
               @mouseenter="activeCategoryId = item.id"
               @mouseleave="clearActiveCategory"
+              @click="goCategoryBills(item.id)"
             >
               <div class="legend-head">
                 <span class="legend-name">
@@ -348,7 +403,7 @@ onMounted(() => {
                 <span :style="{ width: `${Math.max(3, item.percent)}%`, background: item.color }"></span>
               </div>
               <div class="legend-percent">{{ item.percent.toFixed(1) }}%</div>
-            </div>
+            </button>
           </div>
         </div>
         <el-empty v-else description="本月还没有支出记录" :image-size="80" />
@@ -359,7 +414,7 @@ onMounted(() => {
           <div class="card-heading">
             <div>
               <h3>收支趋势</h3>
-              <p>近 6 个月收入与支出对比</p>
+              <p>近 6 个月收入与支出对比 · 点击柱体筛选账单</p>
             </div>
             <div class="trend-legend">
               <span><i class="income-dot"></i>收入</span>
@@ -369,23 +424,29 @@ onMounted(() => {
         </template>
 
         <div class="trend-chart">
-          <div v-for="item in trend" :key="item.key" class="trend-col">
+          <div v-for="item in trend" :key="item.key" class="trend-col" @click="goMonthBills(item.key)">
             <div class="trend-tooltip">
               <strong>{{ item.label }}</strong>
               <span><i class="income-dot"></i>收入 {{ formatYuan(item.income) }}</span>
               <span><i class="expense-dot"></i>支出 {{ formatYuan(item.expense) }}</span>
             </div>
             <div class="bar-pair">
-              <div
+              <button
+                type="button"
                 class="bar income"
                 :class="{ current: item.key === selectedMonth }"
                 :style="{ height: barHeight(item.income) }"
-              ></div>
-              <div
+                :aria-label="`${item.label}收入账单`"
+                @click.stop="goTrendTypeBills(item.key, 2)"
+              ></button>
+              <button
+                type="button"
                 class="bar expense"
                 :class="{ current: item.key === selectedMonth }"
                 :style="{ height: barHeight(item.expense) }"
-              ></div>
+                :aria-label="`${item.label}支出账单`"
+                @click.stop="goTrendTypeBills(item.key, 1)"
+              ></button>
             </div>
             <span class="trend-month" :class="{ current: item.key === selectedMonth }">{{ item.label }}</span>
           </div>
@@ -423,7 +484,13 @@ onMounted(() => {
         </template>
 
         <div v-if="recentBills.length" class="bill-list">
-          <div v-for="bill in recentBills" :key="bill.id" class="bill-row">
+          <button
+            v-for="bill in recentBills"
+            :key="bill.id"
+            type="button"
+            class="bill-row"
+            @click="goRecentBill(bill)"
+          >
             <div
               class="bill-icon"
               :style="{
@@ -440,7 +507,7 @@ onMounted(() => {
             <div class="bill-amount" :class="bill.type === 2 ? 'money-income' : 'money-expense'">
               {{ bill.type === 2 ? '+' : '-' }}¥{{ formatMoney(bill.amount) }}
             </div>
-          </div>
+          </button>
         </div>
         <el-empty v-else description="本月还没有账单" :image-size="80" />
       </el-card>
@@ -692,8 +759,14 @@ onMounted(() => {
 
 .legend-item {
   position: relative;
+  width: 100%;
   padding-right: 42px;
-  cursor: default;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
   transform-origin: left center;
   transition:
     transform 0.22s ease,
@@ -826,7 +899,7 @@ onMounted(() => {
   align-items: center;
   min-width: 0;
   border-radius: 10px;
-  cursor: default;
+  cursor: pointer;
   transition: background 0.22s ease;
 }
 
@@ -901,9 +974,13 @@ onMounted(() => {
 }
 
 .bar {
+  display: block;
   width: 15px;
   max-width: 18px;
+  padding: 0;
+  border: none;
   border-radius: 6px 6px 3px 3px;
+  cursor: pointer;
   transform-origin: bottom center;
   transition:
     height 0.3s ease,
@@ -1020,8 +1097,19 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+  width: 100%;
   padding: 11px 0;
+  border: none;
   border-bottom: 1px solid #f2f5f9;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+
+.bill-row:hover {
+  background: #fafcff;
 }
 
 .bill-row:first-child {

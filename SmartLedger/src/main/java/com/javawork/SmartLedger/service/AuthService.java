@@ -29,6 +29,8 @@ public class AuthService {
 
 	private final JwtService jwtService;
 
+	private final CategoryService categoryService;
+
 	@Transactional
 	public AuthResponse register(RegisterRequest request) {
 		String username = request.username().trim();
@@ -48,6 +50,7 @@ public class AuthService {
 		catch (DataIntegrityViolationException ex) {
 			throw new BizException(ErrorCode.CONFLICT, "用户名已存在");
 		}
+		this.categoryService.provisionPresetCategories(user.getId());
 		return buildAuthResponse(user);
 	}
 

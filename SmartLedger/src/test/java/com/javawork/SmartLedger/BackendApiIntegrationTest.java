@@ -119,16 +119,21 @@ class BackendApiIntegrationTest {
 			.andReturn();
 		long foodCategoryId = findCategoryId(categoryResult, "餐饮");
 		long salaryCategoryId = findCategoryId(categoryResult, "工资");
+		long otherCategoryId = findCategoryId(categoryResult, "其他");
 		assertThat(foodCategoryId).isPositive();
 		assertThat(salaryCategoryId).isPositive();
+		assertThat(otherCategoryId).isPositive();
 
+		// 初始分类归属于当前用户，支持编辑和删除
 		this.mockMvc
-			.perform(put("/api/categories/{id}", foodCategoryId).header("Authorization", bearer(aliceToken))
+			.perform(put("/api/categories/{id}", otherCategoryId).header("Authorization", bearer(aliceToken))
 				.contentType(MediaType.APPLICATION_JSON)
-				.content("{\"name\":\"改名\",\"type\":1,\"icon\":\"🍜\",\"color\":\"#f97316\"}"))
-			.andExpect(status().isForbidden());
-		this.mockMvc.perform(delete("/api/categories/{id}", foodCategoryId).header("Authorization", bearer(aliceToken)))
-			.andExpect(status().isForbidden());
+				.content("{\"name\":\"杂项\",\"type\":1,\"icon\":\"📦\",\"color\":\"#94a3b8\"}"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.data.name").value("杂项"))
+			.andExpect(jsonPath("$.data.preset").value(true));
+		this.mockMvc.perform(delete("/api/categories/{id}", otherCategoryId).header("Authorization", bearer(aliceToken)))
+			.andExpect(status().isOk());
 
 		MvcResult customCategory = this.mockMvc
 			.perform(post("/api/categories").header("Authorization", bearer(aliceToken))
@@ -277,10 +282,13 @@ class BackendApiIntegrationTest {
 			.andExpect(status().isOk());
 		this.mockMvc
 			.perform(delete("/api/categories/{id}", foodCategoryId).header("Authorization", bearer(aliceToken)))
-			.andExpect(status().isForbidden());
+			.andExpect(status().isConflict());
 
 		this.mockMvc
 			.perform(delete("/api/bills/{id}", expenseBillId).header("Authorization", bearer(aliceToken)))
+			.andExpect(status().isOk());
+		this.mockMvc
+			.perform(delete("/api/categories/{id}", foodCategoryId).header("Authorization", bearer(aliceToken)))
 			.andExpect(status().isOk());
 		this.mockMvc.perform(get("/api/bills/{id}", expenseBillId).header("Authorization", bearer(aliceToken)))
 			.andExpect(status().isNotFound());

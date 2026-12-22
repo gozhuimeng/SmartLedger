@@ -100,7 +100,7 @@ public class LedgerTools {
 	public String listCategories() {
 		reportProgress("正在查询分类信息…");
 		List<Category> categories = this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
-			.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, this.userId))
+			.eq(Category::getUserId, this.userId)
 			.orderByAsc(Category::getType)
 			.orderByAsc(Category::getSort)
 			.orderByAsc(Category::getId));
@@ -214,7 +214,7 @@ public class LedgerTools {
 			}
 
 			Category category = this.categoryMapper.selectById(categoryId);
-			if (category == null || (category.getUserId() != null && !category.getUserId().equals(this.userId))) {
+			if (category == null || category.getUserId() == null || !category.getUserId().equals(this.userId)) {
 				return error("分类不存在或无权使用");
 			}
 			if (!category.getType().equals(type)) {
@@ -251,7 +251,7 @@ public class LedgerTools {
 		try {
 			Long nextCategoryId = categoryId != null ? categoryId : current.categoryId();
 			Category category = this.categoryMapper.selectById(nextCategoryId);
-			if (category == null || (category.getUserId() != null && !category.getUserId().equals(this.userId))) {
+			if (category == null || category.getUserId() == null || !category.getUserId().equals(this.userId)) {
 				return error("分类不存在或无权使用");
 			}
 

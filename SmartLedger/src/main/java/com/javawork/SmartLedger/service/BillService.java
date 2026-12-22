@@ -167,7 +167,7 @@ public class BillService {
 
 	private Category validateCategory(Long userId, Long categoryId, Integer type) {
 		Category category = this.categoryMapper.selectById(categoryId);
-		if (category == null || (category.getUserId() != null && !category.getUserId().equals(userId))) {
+		if (category == null || category.getUserId() == null || !category.getUserId().equals(userId)) {
 			throw new BizException(ErrorCode.BAD_REQUEST, "分类不存在或无权使用");
 		}
 		if (!category.getType().equals(type)) {

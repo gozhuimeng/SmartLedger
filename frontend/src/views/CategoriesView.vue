@@ -57,7 +57,6 @@ function openCreate() {
 }
 
 function openEdit(category: Category) {
-  if (category.preset) return
   editingId.value = category.id
   Object.assign(form, {
     name: category.name,
@@ -111,17 +110,13 @@ async function submitForm() {
 }
 
 async function handleDelete(category: Category) {
-  if (category.preset) {
-    ElMessage.warning('系统预置分类不可删除')
-    return
-  }
   if (category.billCount > 0) {
     ElMessage.warning(`该分类下已有 ${category.billCount} 笔账单，请先调整或删除相关账单`)
     return
   }
 
   try {
-    await ElMessageBox.confirm(`确认删除自定义分类「${category.name}」吗？`, '删除分类', {
+    await ElMessageBox.confirm(`确认删除分类「${category.name}」吗？`, '删除分类', {
       type: 'warning',
       confirmButtonText: '确认删除',
       cancelButtonText: '取消',
@@ -172,7 +167,7 @@ onMounted(loadCategories)
 
     <div class="category-tip">
       <span class="tip-badge">说明</span>
-      <span>系统预置分类不可编辑或删除；自定义分类在删除前需先清空该分类下的账单。</span>
+      <span>分类支持自由编辑和删除；若该分类下已有账单，请先调整或删除相关账单后再删除分类。</span>
     </div>
 
     <section v-loading="loading" class="category-grid">
@@ -184,9 +179,6 @@ onMounted(loadCategories)
           >
             {{ item.icon }}
           </div>
-          <el-tag :type="item.preset ? 'info' : 'primary'" effect="plain" size="small" round>
-            {{ item.preset ? '系统预置' : '自定义' }}
-          </el-tag>
         </div>
 
         <div class="category-info">
@@ -199,13 +191,12 @@ onMounted(loadCategories)
 
         <div class="category-color-bar" :style="{ background: item.color }"></div>
 
-        <div v-if="!item.preset" class="category-actions">
+        <div class="category-actions">
           <el-button size="small" :icon="EditPen" @click="openEdit(item)">编辑</el-button>
           <el-button size="small" type="danger" plain :icon="Delete" @click="handleDelete(item)">
             删除
           </el-button>
         </div>
-        <div v-else class="category-lock">系统维护，不可修改</div>
       </div>
 
       <button type="button" class="add-category-card" @click="openCreate">
