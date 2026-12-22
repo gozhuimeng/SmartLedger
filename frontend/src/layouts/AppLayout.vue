@@ -12,11 +12,13 @@ import {
   Wallet,
 } from '@element-plus/icons-vue'
 
+import { useLedgerStore } from '@/stores/ledger'
 import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
+const ledgerStore = useLedgerStore()
 
 const mobileNavOpen = ref(false)
 
@@ -41,6 +43,7 @@ watch(
 function handleCommand(command: string) {
   if (command === 'logout') {
     userStore.logout()
+    ledgerStore.clear()
     ElMessage.success('已退出登录')
     router.replace('/login')
   }
@@ -82,7 +85,7 @@ function handleCommand(command: string) {
             打开助手
           </el-button>
         </div>
-        <div class="prototype-tip">产品原型 v0.1 · 数据为本地演示</div>
+        <div class="prototype-tip">数据已接入后端 · 账户相互隔离</div>
       </div>
     </aside>
 
@@ -120,7 +123,7 @@ function handleCommand(command: string) {
         </div>
 
         <div class="topbar-right">
-          <el-tag round effect="plain" class="prototype-tag">原型演示</el-tag>
+          <el-tag round effect="plain" class="prototype-tag">服务已连接</el-tag>
           <el-dropdown trigger="click" @command="handleCommand">
             <div class="user-chip">
               <div class="avatar">{{ avatarText }}</div>

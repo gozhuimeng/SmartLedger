@@ -181,6 +181,8 @@ class BackendApiIntegrationTest {
 				.param("keyword", "午饭"))
 			.andExpect(status().isOk())
 			.andExpect(jsonPath("$.data.total").value(1))
+			.andExpect(jsonPath("$.data.income").value(0))
+			.andExpect(jsonPath("$.data.expense").value(36.50))
 			.andExpect(jsonPath("$.data.records[0].remark").value("午饭"));
 
 		this.mockMvc
@@ -190,7 +192,9 @@ class BackendApiIntegrationTest {
 				.param("page", "1")
 				.param("size", "10"))
 			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.data.total").value(2));
+			.andExpect(jsonPath("$.data.total").value(2))
+			.andExpect(jsonPath("$.data.income").value(12000.00))
+			.andExpect(jsonPath("$.data.expense").value(36.50));
 
 		this.mockMvc
 			.perform(put("/api/bills/{id}", expenseBillId).header("Authorization", bearer(aliceToken))
@@ -199,6 +203,23 @@ class BackendApiIntegrationTest {
 			.andExpect(status().isOk())
 			.andExpect(jsonPath("$.data.amount").value(40.00))
 			.andExpect(jsonPath("$.data.source").value(1));
+
+		this.mockMvc
+			.perform(get("/api/bills").header("Authorization", bearer(aliceToken))
+				.param("type", "1"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.data.total").value(1))
+			.andExpect(jsonPath("$.data.income").value(0))
+			.andExpect(jsonPath("$.data.expense").value(40.00));
+
+		MvcResult categoriesAfterBills = this.mockMvc
+			.perform(get("/api/categories").header("Authorization", bearer(aliceToken)))
+			.andExpect(status().isOk())
+			.andReturn();
+		List<?> foodCounts = JsonPath.read(body(categoriesAfterBills),
+				"$.data[?(@.id == " + foodCategoryId + ")].billCount");
+		assertThat(foodCounts).hasSize(1);
+		assertThat(((Number) foodCounts.get(0)).longValue()).isEqualTo(1L);
 
 		this.mockMvc.perform(get("/api/bills/{id}", expenseBillId).header("Authorization", bearer(aliceToken)))
 			.andExpect(status().isOk())

@@ -49,12 +49,21 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   const userStore = useUserStore()
 
   if (!to.meta.public && !userStore.isLoggedIn) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
+
+  if (userStore.isLoggedIn && !userStore.profile) {
+    try {
+      await userStore.fetchProfile()
+    } catch {
+      return { path: '/login', query: { redirect: to.fullPath } }
+    }
+  }
+
   if (to.path === '/login' && userStore.isLoggedIn) {
     return { path: '/dashboard' }
   }

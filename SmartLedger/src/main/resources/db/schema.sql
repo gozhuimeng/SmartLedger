@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS bill (
     source TINYINT NOT NULL DEFAULT 1,
     deleted TINYINT NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_bill_user_time (user_id, bill_time),
+    INDEX idx_bill_user_category (user_id, category_id)
 );
 
 CREATE TABLE IF NOT EXISTS ai_chat_message (
@@ -39,7 +41,8 @@ CREATE TABLE IF NOT EXISTS ai_chat_message (
     session_id VARCHAR(64) NOT NULL,
     role VARCHAR(16) NOT NULL,
     content TEXT NOT NULL,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_chat_user_session (user_id, session_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS ai_chat_session (
@@ -56,7 +59,3 @@ CREATE TABLE IF NOT EXISTS ai_chat_session (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_ai_chat_session UNIQUE (user_id, session_id)
 );
-
-CREATE INDEX idx_bill_user_time ON bill (user_id, bill_time);
-CREATE INDEX idx_bill_user_category ON bill (user_id, category_id);
-CREATE INDEX idx_chat_user_session ON ai_chat_message (user_id, session_id, id);

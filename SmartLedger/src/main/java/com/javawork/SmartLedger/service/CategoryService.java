@@ -35,7 +35,10 @@ public class CategoryService {
 			wrapper.eq(Category::getType, type);
 		}
 		wrapper.orderByAsc(Category::getType).orderByAsc(Category::getSort).orderByAsc(Category::getId);
-		return this.categoryMapper.selectList(wrapper).stream().map(this::toResponse).toList();
+		return this.categoryMapper.selectList(wrapper)
+			.stream()
+			.map((category) -> toResponse(category, countBills(userId, category.getId())))
+			.toList();
 	}
 
 	@Transactional
@@ -51,7 +54,7 @@ public class CategoryService {
 		category.setColor(StringUtils.hasText(request.color()) ? request.color().trim() : "#94a3b8");
 		category.setSort(100);
 		this.categoryMapper.insert(category);
-		return toResponse(category);
+		return toResponse(category, 0);
 	}
 
 	@Transactional
@@ -72,7 +75,7 @@ public class CategoryService {
 			category.setColor(request.color().trim());
 		}
 		this.categoryMapper.updateById(category);
-		return toResponse(category);
+		return toResponse(category, countBills(userId, categoryId));
 	}
 
 	@Transactional
@@ -122,9 +125,9 @@ public class CategoryService {
 			.and((wrapper) -> wrapper.isNull(Category::getUserId).or().eq(Category::getUserId, userId));
 	}
 
-	private CategoryResponse toResponse(Category category) {
+	private CategoryResponse toResponse(Category category, long billCount) {
 		return new CategoryResponse(category.getId(), category.getName(), category.getType(), category.getIcon(),
-				category.getColor(), category.getUserId() == null);
+				category.getColor(), category.getUserId() == null, billCount);
 	}
 
 }

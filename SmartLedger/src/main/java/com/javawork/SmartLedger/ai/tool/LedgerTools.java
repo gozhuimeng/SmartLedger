@@ -17,7 +17,6 @@ import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.util.StringUtils;
 
 import com.javawork.SmartLedger.common.BizException;
-import com.javawork.SmartLedger.common.PageResult;
 import com.javawork.SmartLedger.dto.BillQuery;
 import com.javawork.SmartLedger.dto.BillRequest;
 import com.javawork.SmartLedger.entity.Category;
@@ -25,6 +24,7 @@ import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.service.BillService;
 import com.javawork.SmartLedger.service.StatsService;
 import com.javawork.SmartLedger.vo.BillDraftResponse;
+import com.javawork.SmartLedger.vo.BillPageResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
 import com.javawork.SmartLedger.vo.CategoryStatItem;
 import com.javawork.SmartLedger.vo.StatsOverview;
@@ -140,7 +140,7 @@ public class LedgerTools {
 			int size = limit == null ? 5 : Math.max(1, Math.min(20, limit));
 			query.setPage(1);
 			query.setSize(size);
-			PageResult<BillResponse> result = this.billService.page(this.userId, query);
+			BillPageResponse result = this.billService.page(this.userId, query);
 			List<Map<String, Object>> records = result.records()
 				.stream()
 				.map((bill) -> Map.<String, Object>of("id", bill.id(), "categoryId", bill.categoryId(), "categoryName",

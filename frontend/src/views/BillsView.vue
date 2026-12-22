@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import {
@@ -10,8 +10,9 @@ import {
   Search,
 } from '@element-plus/icons-vue'
 
+import { billApi } from '@/api'
 import { useLedgerStore } from '@/stores/ledger'
-import type { Bill, BillSource, TxType } from '@/types'
+import type { Bill, BillInput, BillSource, TxType } from '@/types'
 import { SOURCE_LABEL, formatDate, formatMoney } from '@/utils/format'
 
 const route = useRoute()
@@ -24,6 +25,15 @@ const keyword = ref('')
 const page = ref(1)
 const pageSize = ref(8)
 
+const loading = ref(false)
+const saving = ref(false)
+const bills = ref<Bill[]>([])
+const total = ref(0)
+const summary = ref({ expense: 0, income: 0, count: 0 })
+
+let loadTimer: number | undefined
+let loadSequence = 0
+
 const filterCategories = computed(() => {
   if (typeFilter.value === 'all') return ledger.categories
   return ledger.categories.filter((item) => item.type === typeFilter.value)
@@ -35,53 +45,66 @@ watch(typeFilter, () => {
   }
 })
 
-const filteredBills = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  return ledger.bills
-    .filter((bill) => {
-      if (typeFilter.value !== 'all' && bill.type !== typeFilter.value) return false
-      if (categoryFilter.value && bill.categoryId !== categoryFilter.value) return false
-      if (dateRange.value.length === 2) {
-        const [start, end] = dateRange.value
-        if (bill.billTime < start || bill.billTime > end) return false
-      }
-      if (kw) {
-        const categoryName = ledger.getCategory(bill.categoryId)?.name ?? ''
-        if (!bill.remark.toLowerCase().includes(kw) && !categoryName.toLowerCase().includes(kw)) {
-          return false
-        }
-      }
-      return true
+const filterSummary = computed(() => summary.value)
+
+const pagedBills = computed(() => bills.value)
+
+async function loadBills() {
+  const sequence = ++loadSequence
+  loading.value = true
+  try {
+    const [startDate, endDate] =
+      dateRange.value.length === 2 ? dateRange.value : [undefined, undefined]
+    const result = await billApi.page({
+      type: typeFilter.value === 'all' ? undefined : typeFilter.value,
+      categoryId: categoryFilter.value,
+      startDate,
+      endDate,
+      keyword: keyword.value.trim() || undefined,
+      page: page.value,
+      size: pageSize.value,
     })
-    .sort((a, b) => b.billTime.localeCompare(a.billTime) || b.id - a.id)
-})
-
-const filterSummary = computed(() => {
-  let expense = 0
-  let income = 0
-  for (const bill of filteredBills.value) {
-    if (bill.type === 1) expense += bill.amount
-    else income += bill.amount
+    if (sequence !== loadSequence) return
+    bills.value = result.records
+    total.value = result.total
+    summary.value = {
+      income: Number(result.income),
+      expense: Number(result.expense),
+      count: result.total,
+    }
+  } catch (error) {
+    if (sequence === loadSequence) {
+      ElMessage.error(error instanceof Error ? error.message : '加载账单失败')
+    }
+  } finally {
+    if (sequence === loadSequence) loading.value = false
   }
-  return { expense, income, count: filteredBills.value.length }
+}
+
+function scheduleLoad(resetPage = false) {
+  if (resetPage && page.value !== 1) {
+    page.value = 1
+  }
+  if (loadTimer) window.clearTimeout(loadTimer)
+  loadTimer = window.setTimeout(() => {
+    loadTimer = undefined
+    void loadBills()
+  }, 250)
+}
+
+watch([typeFilter, categoryFilter, dateRange, keyword], () => scheduleLoad(true), {
+  deep: true,
 })
 
-const pagedBills = computed(() => {
-  const start = (page.value - 1) * pageSize.value
-  return filteredBills.value.slice(start, start + pageSize.value)
+watch(pageSize, () => {
+  if (page.value !== 1) {
+    page.value = 1
+  } else {
+    scheduleLoad()
+  }
 })
 
-watch([typeFilter, categoryFilter, dateRange, keyword, pageSize], () => {
-  page.value = 1
-})
-
-watch(
-  () => filteredBills.value.length,
-  (length) => {
-    const maxPage = Math.max(1, Math.ceil(length / pageSize.value))
-    if (page.value > maxPage) page.value = maxPage
-  },
-)
+watch(page, () => scheduleLoad())
 
 function resetFilters() {
   typeFilter.value = 'all'
@@ -89,6 +112,7 @@ function resetFilters() {
   dateRange.value = []
   keyword.value = ''
   page.value = 1
+  scheduleLoad()
 }
 
 // ---------- 新增 / 编辑弹窗 ----------
@@ -145,10 +169,11 @@ function handleFormTypeChange() {
 }
 
 async function submitForm() {
+  if (saving.value) return
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid || form.categoryId === undefined || form.amount === undefined) return
 
-  const payload = {
+  const payload: BillInput = {
     categoryId: form.categoryId,
     type: form.type,
     amount: Number(form.amount),
@@ -157,14 +182,30 @@ async function submitForm() {
     source: form.source,
   }
 
-  if (editingId.value !== null) {
-    ledger.updateBill(editingId.value, payload)
-    ElMessage.success('账单已更新')
-  } else {
-    ledger.addBill(payload)
-    ElMessage.success('已记入账单')
+  saving.value = true
+  try {
+    if (editingId.value !== null) {
+      await billApi.update(editingId.value, payload)
+      ElMessage.success('账单已更新')
+      dialogVisible.value = false
+      if (loadTimer) window.clearTimeout(loadTimer)
+      await loadBills()
+    } else {
+      await billApi.create(payload)
+      ElMessage.success('已记入账单')
+      dialogVisible.value = false
+      if (page.value !== 1) {
+        page.value = 1
+      } else {
+        if (loadTimer) window.clearTimeout(loadTimer)
+        await loadBills()
+      }
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存账单失败')
+  } finally {
+    saving.value = false
   }
-  dialogVisible.value = false
 }
 
 async function handleDelete(bill: Bill) {
@@ -177,12 +218,32 @@ async function handleDelete(bill: Bill) {
   } catch {
     return
   }
-  ledger.removeBill(bill.id)
-  ElMessage.success('账单已删除')
+  try {
+    await billApi.remove(bill.id)
+    ElMessage.success('账单已删除')
+    if (bills.value.length === 1 && page.value > 1) {
+      page.value -= 1
+    } else {
+      if (loadTimer) window.clearTimeout(loadTimer)
+      await loadBills()
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '删除账单失败')
+  }
 }
 
-onMounted(() => {
+onMounted(async () => {
+  try {
+    await ledger.fetchCategories(true)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载分类失败')
+  }
+  await loadBills()
   if (route.query.action === 'create') openCreate()
+})
+
+onBeforeUnmount(() => {
+  if (loadTimer) window.clearTimeout(loadTimer)
 })
 </script>
 
@@ -224,7 +285,7 @@ onMounted(() => {
       </div>
     </el-card>
 
-    <el-card class="panel-card list-card" shadow="never">
+    <el-card v-loading="loading" class="panel-card list-card" shadow="never">
       <template #header>
         <div class="list-head">
           <div class="summary-chips">
@@ -326,7 +387,7 @@ onMounted(() => {
         <el-pagination
           v-model:current-page="page"
           v-model:page-size="pageSize"
-          :total="filteredBills.length"
+          :total="total"
           :page-sizes="[8, 15, 30]"
           layout="total, sizes, prev, pager, next"
           :pager-count="5"
@@ -392,7 +453,7 @@ onMounted(() => {
 
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitForm">
+        <el-button type="primary" :loading="saving" @click="submitForm">
           {{ editingId !== null ? '保存修改' : '确认记账' }}
         </el-button>
       </template>

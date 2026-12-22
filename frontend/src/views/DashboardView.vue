@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import {
   ArrowDown,
   ArrowRight,
@@ -14,9 +15,9 @@ import {
   Wallet,
 } from '@element-plus/icons-vue'
 
-import { useLedgerStore } from '@/stores/ledger'
+import { billApi, statsApi } from '@/api'
 import { useUserStore } from '@/stores/user'
-import type { TxType } from '@/types'
+import type { Bill, StatsOverview } from '@/types'
 import {
   addMonths,
   formatMoney,
@@ -26,12 +27,12 @@ import {
 } from '@/utils/format'
 
 const router = useRouter()
-const ledger = useLedgerStore()
 const userStore = useUserStore()
 
 const currentMonth = getMonthKey()
 const selectedMonth = ref(currentMonth)
 const activeCategoryId = ref<number | null>(null)
+const loading = ref(false)
 
 const monthOptions = Array.from({ length: 6 }, (_, index) => {
   const key = addMonths(currentMonth, -index)
@@ -51,22 +52,29 @@ function formatYuan(value: number): string {
   return `${value < 0 ? '-' : ''}¥${formatMoney(Math.abs(value))}`
 }
 
-function summarize(monthKey: string) {
-  let income = 0
-  let expense = 0
-  let count = 0
-  for (const bill of ledger.bills) {
-    if (!bill.billTime.startsWith(monthKey)) continue
-    count += 1
-    if (bill.type === 2) income += bill.amount
-    else expense += bill.amount
+function normalizeOverview(overview: StatsOverview): StatsOverview {
+  return {
+    income: Number(overview.income),
+    expense: Number(overview.expense),
+    balance: Number(overview.balance),
+    count: Number(overview.count),
   }
-  return { income, expense, balance: income - expense, count }
 }
 
-const monthBills = computed(() => ledger.bills.filter((bill) => bill.billTime.startsWith(selectedMonth.value)))
-const summary = computed(() => summarize(selectedMonth.value))
-const prevSummary = computed(() => summarize(addMonths(selectedMonth.value, -1)))
+const summary = ref<StatsOverview>({ income: 0, expense: 0, balance: 0, count: 0 })
+const prevSummary = ref<StatsOverview>({ income: 0, expense: 0, balance: 0, count: 0 })
+const categoryStats = ref<
+  Array<{
+    id: number
+    name: string
+    icon: string
+    color: string
+    amount: number
+    percent: number
+  }>
+>([])
+const trend = ref<Array<{ key: string; label: string; income: number; expense: number }>>([])
+const recentBills = ref<Bill[]>([])
 
 function changeHint(current: number, previous: number): { text: string; up: boolean | null } {
   if (previous === 0) return { text: '暂无上月对比', up: null }
@@ -112,28 +120,6 @@ const statCards = computed(() => {
       suffix: '笔',
     },
   ]
-})
-
-const categoryStats = computed(() => {
-  const totals = new Map<number, number>()
-  for (const bill of monthBills.value) {
-    if (bill.type !== 1) continue
-    totals.set(bill.categoryId, (totals.get(bill.categoryId) ?? 0) + bill.amount)
-  }
-  const total = summary.value.expense
-  return Array.from(totals.entries())
-    .map(([categoryId, amount]) => {
-      const category = ledger.getCategory(categoryId)
-      return {
-        id: categoryId,
-        name: category?.name ?? '未分类',
-        icon: category?.icon ?? '📦',
-        color: category?.color ?? '#94a3b8',
-        amount,
-        percent: total > 0 ? (amount / total) * 100 : 0,
-      }
-    })
-    .sort((a, b) => b.amount - a.amount)
 })
 
 const activeCategory = computed(
@@ -187,31 +173,11 @@ function clearActiveCategory() {
   activeCategoryId.value = null
 }
 
-const trend = computed(() => {
-  const months = Array.from({ length: 6 }, (_, index) => addMonths(selectedMonth.value, index - 5))
-  return months.map((monthKey) => {
-    let income = 0
-    let expense = 0
-    for (const bill of ledger.bills) {
-      if (!bill.billTime.startsWith(monthKey)) continue
-      if (bill.type === 2) income += bill.amount
-      else expense += bill.amount
-    }
-    return { key: monthKey, label: formatShortMonth(monthKey), income, expense }
-  })
-})
-
 const trendMax = computed(() => Math.max(1, ...trend.value.flatMap((item) => [item.income, item.expense])))
 
 function barHeight(value: number): string {
   return `${Math.max(3, (value / trendMax.value) * 100)}%`
 }
-
-const recentBills = computed(() =>
-  [...monthBills.value]
-    .sort((a, b) => b.billTime.localeCompare(a.billTime) || b.id - a.id)
-    .slice(0, 6),
-)
 
 const quickPrompts = ['我本月花了多少？', '帮我记一笔：昨天午饭 28 元', '分析一下我的消费结构']
 
@@ -219,13 +185,73 @@ function goPrompt(prompt: string) {
   router.push({ path: '/assistant', query: { q: prompt } })
 }
 
-function typeText(type: TxType): string {
+function typeText(type: number): string {
   return type === 1 ? '支出' : '收入'
 }
+
+function monthRange(monthKey: string): { start: string; end: string } {
+  const [year, month] = monthKey.split('-').map(Number)
+  const lastDay = new Date(year, month, 0).getDate()
+  return {
+    start: `${monthKey}-01`,
+    end: `${monthKey}-${String(lastDay).padStart(2, '0')}`,
+  }
+}
+
+let loadSequence = 0
+
+async function loadDashboard() {
+  const sequence = ++loadSequence
+  loading.value = true
+  const month = selectedMonth.value
+  const range = monthRange(month)
+  try {
+    const [current, previous, categories, trendItems, recent] = await Promise.all([
+      statsApi.overview(month),
+      statsApi.overview(addMonths(month, -1)),
+      statsApi.category(month, 1),
+      statsApi.trend(addMonths(month, -5), month),
+      billApi.page({ startDate: range.start, endDate: range.end, page: 1, size: 6 }),
+    ])
+    if (sequence !== loadSequence) return
+    summary.value = normalizeOverview(current)
+    prevSummary.value = normalizeOverview(previous)
+    categoryStats.value = categories.map((item) => ({
+      id: item.categoryId,
+      name: item.name,
+      icon: item.icon,
+      color: item.color,
+      amount: Number(item.amount),
+      percent: Number(item.percent),
+    }))
+    trend.value = trendItems.map((item) => ({
+      key: item.month,
+      label: formatShortMonth(item.month),
+      income: Number(item.income),
+      expense: Number(item.expense),
+    }))
+    recentBills.value = recent.records
+  } catch (error) {
+    if (sequence === loadSequence) {
+      ElMessage.error(error instanceof Error ? error.message : '加载概览数据失败')
+    }
+  } finally {
+    if (sequence === loadSequence) loading.value = false
+  }
+}
+
+watch(selectedMonth, () => {
+  activeCategoryId.value = null
+  void loadDashboard()
+})
+
+onMounted(() => {
+  void loadDashboard()
+})
 </script>
 
 <template>
-  <div class="page dashboard-page">
+  <div v-loading="loading" class="page dashboard-page">
     <section class="welcome-row">
       <div>
         <h2>{{ greeting }}，{{ userStore.displayName }} 👋</h2>
@@ -401,14 +427,14 @@ function typeText(type: TxType): string {
             <div
               class="bill-icon"
               :style="{
-                background: `${ledger.getCategory(bill.categoryId)?.color ?? '#94a3b8'}1a`,
-                color: ledger.getCategory(bill.categoryId)?.color ?? '#64748b',
+                background: `${bill.categoryColor ?? '#94a3b8'}1a`,
+                color: bill.categoryColor ?? '#64748b',
               }"
             >
-              {{ ledger.getCategory(bill.categoryId)?.icon ?? '📦' }}
+              {{ bill.categoryIcon ?? '📦' }}
             </div>
             <div class="bill-main">
-              <strong>{{ ledger.getCategory(bill.categoryId)?.name ?? '未分类' }}</strong>
+              <strong>{{ bill.categoryName ?? '未分类' }}</strong>
               <span>{{ bill.remark || typeText(bill.type) }} · {{ bill.billTime }}</span>
             </div>
             <div class="bill-amount" :class="bill.type === 2 ? 'money-income' : 'money-expense'">

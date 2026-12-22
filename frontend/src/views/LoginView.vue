@@ -20,8 +20,8 @@ const userStore = useUserStore()
 const mode = ref<'login' | 'register'>('login')
 const loading = ref(false)
 const form = reactive({
-  username: 'demo',
-  password: '123456',
+  username: '',
+  password: '',
   nickname: '',
   confirmPassword: '',
 })
@@ -36,42 +36,56 @@ const highlights = [
 
 function switchMode(next: 'login' | 'register') {
   mode.value = next
-  form.password = next === 'login' ? '123456' : ''
+  form.password = ''
   form.confirmPassword = ''
 }
 
-function handleSubmit() {
-  if (!form.username.trim() || !form.password.trim()) {
+async function handleSubmit() {
+  if (loading.value) return
+  const username = form.username.trim()
+  const password = form.password
+  if (!username || !password) {
     ElMessage.warning('请输入用户名和密码')
     return
   }
   if (mode.value === 'register') {
+    if (username.length < 3 || username.length > 30 || !/^[a-zA-Z0-9_-]+$/.test(username)) {
+      ElMessage.warning('用户名需为 3~30 位字母、数字、下划线或短横线')
+      return
+    }
     if (!form.nickname.trim()) {
       ElMessage.warning('请输入昵称')
       return
     }
-    if (form.password.length < 6) {
-      ElMessage.warning('密码至少 6 位')
+    if (password.length < 6 || password.length > 72) {
+      ElMessage.warning('密码长度应为 6~72 位')
       return
     }
-    if (form.password !== form.confirmPassword) {
+    if (password !== form.confirmPassword) {
       ElMessage.warning('两次输入的密码不一致')
       return
     }
   }
 
   loading.value = true
-  window.setTimeout(() => {
+  try {
     if (mode.value === 'login') {
-      userStore.login(form.username, form.username.trim() === 'demo' ? '小周' : undefined)
+      await userStore.login(username, password)
     } else {
-      userStore.login(form.username, form.nickname)
+      await userStore.register({
+        username,
+        password,
+        nickname: form.nickname.trim(),
+      })
     }
-    loading.value = false
     ElMessage.success(mode.value === 'login' ? '登录成功，欢迎回来' : '注册成功，已为你创建独立账户')
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/dashboard'
-    router.replace(redirect)
-  }, 320)
+    await router.replace(redirect)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '操作失败，请稍后重试')
+  } finally {
+    loading.value = false
+  }
 }
 </script>
 
@@ -168,7 +182,7 @@ function handleSubmit() {
 
         <div class="demo-tip">
           <el-icon><ChatDotRound /></el-icon>
-          <span>原型演示阶段：任意非空账号密码均可登录，数据为浏览器本地模拟。</span>
+          <span>登录与注册由后端校验，每个账户的数据相互独立、仅自己可见。</span>
         </div>
       </div>
     </section>

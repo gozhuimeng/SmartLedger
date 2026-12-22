@@ -18,13 +18,13 @@ import org.springframework.util.StringUtils;
 
 import com.javawork.SmartLedger.common.BizException;
 import com.javawork.SmartLedger.common.ErrorCode;
-import com.javawork.SmartLedger.common.PageResult;
 import com.javawork.SmartLedger.dto.BillQuery;
 import com.javawork.SmartLedger.dto.BillRequest;
 import com.javawork.SmartLedger.entity.Bill;
 import com.javawork.SmartLedger.entity.Category;
 import com.javawork.SmartLedger.mapper.BillMapper;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
+import com.javawork.SmartLedger.vo.BillPageResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
 
 @Service
@@ -77,7 +77,7 @@ public class BillService {
 		return toResponse(bill, category);
 	}
 
-	public PageResult<BillResponse> page(Long userId, BillQuery query) {
+	public BillPageResponse page(Long userId, BillQuery query) {
 		if (query.getType() != null && query.getType() != 1 && query.getType() != 2) {
 			throw new BizException(ErrorCode.BAD_REQUEST, "收支类型只能为 1 或 2");
 		}
@@ -86,6 +86,52 @@ public class BillService {
 			throw new BizException(ErrorCode.BAD_REQUEST, "开始日期不能晚于结束日期");
 		}
 
+		List<Long> matchedCategoryIds = StringUtils.hasText(query.getKeyword())
+				? findMatchedCategoryIds(userId, query.getKeyword().trim())
+				: List.of();
+		LambdaQueryWrapper<Bill> wrapper = buildQueryWrapper(userId, query, matchedCategoryIds);
+		wrapper.orderByDesc(Bill::getBillTime).orderByDesc(Bill::getId);
+
+		Page<Bill> page = this.billMapper.selectPage(new Page<>(query.getPage(), query.getSize()), wrapper);
+		List<Long> categoryIds = page.getRecords().stream().map(Bill::getCategoryId).distinct().toList();
+		Map<Long, Category> categoryMap = categoryIds.isEmpty() ? Map.of()
+				: this.categoryMapper.selectByIds(categoryIds)
+					.stream()
+					.collect(Collectors.toMap(Category::getId, Function.identity()));
+		List<BillResponse> records = page.getRecords()
+			.stream()
+			.map((bill) -> toResponse(bill, categoryMap.get(bill.getCategoryId())))
+			.toList();
+
+		// 筛选条件覆盖全部匹配账单的收支合计，而不仅是当前页
+		List<Bill> matchingBills = this.billMapper
+			.selectList(buildQueryWrapper(userId, query, matchedCategoryIds).select(Bill::getType, Bill::getAmount));
+		BigDecimal income = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+		BigDecimal expense = income;
+		for (Bill bill : matchingBills) {
+			if (bill.getType() == 2) {
+				income = income.add(bill.getAmount());
+			}
+			else {
+				expense = expense.add(bill.getAmount());
+			}
+		}
+		return new BillPageResponse(records, page.getTotal(), page.getCurrent(), page.getSize(), normalizeAmount(income),
+				normalizeAmount(expense));
+	}
+
+	private List<Long> findMatchedCategoryIds(Long userId, String keyword) {
+		// 分类名匹配需要单独查询可见分类，避免把其他用户的分类暴露出来
+		return this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
+			.select(Category::getId)
+			.like(Category::getName, keyword)
+			.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, userId)))
+			.stream()
+			.map(Category::getId)
+			.toList();
+	}
+
+	private LambdaQueryWrapper<Bill> buildQueryWrapper(Long userId, BillQuery query, List<Long> matchedCategoryIds) {
 		LambdaQueryWrapper<Bill> wrapper = new LambdaQueryWrapper<Bill>().eq(Bill::getUserId, userId);
 		if (query.getType() != null) {
 			wrapper.eq(Bill::getType, query.getType());
@@ -101,14 +147,6 @@ public class BillService {
 		}
 		if (StringUtils.hasText(query.getKeyword())) {
 			String keyword = query.getKeyword().trim();
-			// 分类名匹配需要单独查询可见分类，避免把其他用户的分类暴露出来
-			List<Long> matchedCategoryIds = this.categoryMapper.selectList(new LambdaQueryWrapper<Category>()
-				.select(Category::getId)
-				.like(Category::getName, keyword)
-				.and((w) -> w.isNull(Category::getUserId).or().eq(Category::getUserId, userId)))
-				.stream()
-				.map(Category::getId)
-				.toList();
 			wrapper.and((w) -> {
 				w.like(Bill::getRemark, keyword);
 				if (!matchedCategoryIds.isEmpty()) {
@@ -116,19 +154,7 @@ public class BillService {
 				}
 			});
 		}
-		wrapper.orderByDesc(Bill::getBillTime).orderByDesc(Bill::getId);
-
-		Page<Bill> page = this.billMapper.selectPage(new Page<>(query.getPage(), query.getSize()), wrapper);
-		List<Long> categoryIds = page.getRecords().stream().map(Bill::getCategoryId).distinct().toList();
-		Map<Long, Category> categoryMap = categoryIds.isEmpty() ? Map.of()
-				: this.categoryMapper.selectByIds(categoryIds)
-					.stream()
-					.collect(Collectors.toMap(Category::getId, Function.identity()));
-		List<BillResponse> records = page.getRecords()
-			.stream()
-			.map((bill) -> toResponse(bill, categoryMap.get(bill.getCategoryId())))
-			.toList();
-		return new PageResult<>(records, page.getTotal(), page.getCurrent(), page.getSize());
+		return wrapper;
 	}
 
 	private Bill requireOwned(Long userId, Long billId) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Delete, EditPen, Plus } from '@element-plus/icons-vue'
 
@@ -7,6 +7,8 @@ import { useLedgerStore } from '@/stores/ledger'
 import type { Category, TxType } from '@/types'
 
 const ledger = useLedgerStore()
+const loading = ref(false)
+const saving = ref(false)
 
 const activeType = ref<TxType>(1)
 const shownCategories = computed(() => ledger.categories.filter((item) => item.type === activeType.value))
@@ -68,13 +70,21 @@ function openEdit(category: Category) {
 }
 
 async function submitForm() {
+  if (saving.value) return
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
 
+  const payload = {
+    name: form.name.trim(),
+    type: form.type,
+    icon: form.icon,
+    color: form.color,
+  }
+
   const duplicate = ledger.categories.some(
     (item) =>
-      item.type === form.type &&
-      item.name === form.name.trim() &&
+      item.type === payload.type &&
+      item.name === payload.name &&
       item.id !== editingId.value,
   )
   if (duplicate) {
@@ -82,24 +92,22 @@ async function submitForm() {
     return
   }
 
-  if (editingId.value !== null) {
-    ledger.updateCategory(editingId.value, {
-      name: form.name,
-      icon: form.icon,
-      color: form.color,
-    })
-    ElMessage.success('分类已更新')
-  } else {
-    ledger.addCategory({
-      name: form.name,
-      type: form.type,
-      icon: form.icon,
-      color: form.color,
-    })
-    ElMessage.success('分类已创建')
-    activeType.value = form.type
+  saving.value = true
+  try {
+    if (editingId.value !== null) {
+      await ledger.updateCategory(editingId.value, payload)
+      ElMessage.success('分类已更新')
+    } else {
+      await ledger.addCategory(payload)
+      ElMessage.success('分类已创建')
+      activeType.value = payload.type
+    }
+    dialogVisible.value = false
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存分类失败')
+  } finally {
+    saving.value = false
   }
-  dialogVisible.value = false
 }
 
 async function handleDelete(category: Category) {
@@ -107,9 +115,8 @@ async function handleDelete(category: Category) {
     ElMessage.warning('系统预置分类不可删除')
     return
   }
-  const count = ledger.categoryBillCount(category.id)
-  if (count > 0) {
-    ElMessage.warning(`该分类下已有 ${count} 笔账单，请先调整或删除相关账单`)
+  if (category.billCount > 0) {
+    ElMessage.warning(`该分类下已有 ${category.billCount} 笔账单，请先调整或删除相关账单`)
     return
   }
 
@@ -123,10 +130,26 @@ async function handleDelete(category: Category) {
     return
   }
 
-  if (ledger.removeCategory(category.id)) {
+  try {
+    await ledger.removeCategory(category.id)
     ElMessage.success('分类已删除')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '删除分类失败')
   }
 }
+
+async function loadCategories() {
+  loading.value = true
+  try {
+    await ledger.fetchCategories(true)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载分类失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(loadCategories)
 </script>
 
 <template>
@@ -152,7 +175,7 @@ async function handleDelete(category: Category) {
       <span>系统预置分类不可编辑或删除；自定义分类在删除前需先清空该分类下的账单。</span>
     </div>
 
-    <section class="category-grid">
+    <section v-loading="loading" class="category-grid">
       <div v-for="item in shownCategories" :key="item.id" class="category-card panel-card">
         <div class="category-top">
           <div
@@ -253,7 +276,7 @@ async function handleDelete(category: Category) {
 
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitForm">
+        <el-button type="primary" :loading="saving" @click="submitForm">
           {{ editingId !== null ? '保存修改' : '创建分类' }}
         </el-button>
       </template>

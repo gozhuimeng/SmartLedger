@@ -15,12 +15,12 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import com.javawork.SmartLedger.common.PageResult;
 import com.javawork.SmartLedger.common.Result;
 import com.javawork.SmartLedger.dto.BillQuery;
 import com.javawork.SmartLedger.dto.BillRequest;
 import com.javawork.SmartLedger.security.SecurityUtils;
 import com.javawork.SmartLedger.service.BillService;
+import com.javawork.SmartLedger.vo.BillPageResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
 
 @RestController
@@ -31,7 +31,7 @@ public class BillController {
 	private final BillService billService;
 
 	@GetMapping
-	public Result<PageResult<BillResponse>> page(@AuthenticationPrincipal Jwt jwt,
+	public Result<BillPageResponse> page(@AuthenticationPrincipal Jwt jwt,
 			@Valid @ModelAttribute BillQuery query) {
 		return Result.ok(this.billService.page(SecurityUtils.currentUserId(jwt), query));
 	}

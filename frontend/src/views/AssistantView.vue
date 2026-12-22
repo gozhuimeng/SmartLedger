@@ -15,16 +15,11 @@ import {
   VideoPlay,
 } from '@element-plus/icons-vue'
 
+import { aiApi } from '@/api'
 import { useLedgerStore } from '@/stores/ledger'
-import type { BillDraft, BillSource, TxType } from '@/types'
-import {
-  SOURCE_LABEL,
-  daysAgo,
-  formatClock,
-  formatDate,
-  formatMoney,
-  getMonthKey,
-} from '@/utils/format'
+import { useUserStore } from '@/stores/user'
+import type { AiChatResponse, BillDraft, BillDraftInput } from '@/types'
+import { SOURCE_LABEL, formatClock, formatMoney } from '@/utils/format'
 
 interface ChatDraft extends BillDraft {
   id: string
@@ -43,6 +38,32 @@ interface ChatMessage {
 const route = useRoute()
 const router = useRouter()
 const ledger = useLedgerStore()
+const userStore = useUserStore()
+
+function createSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `session-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function loadSessionId(): string {
+  const key = `smartledger:ai-session:${userStore.profile?.id ?? 'anonymous'}`
+  try {
+    const existing = localStorage.getItem(key)
+    if (existing) return existing
+    const created = createSessionId()
+    localStorage.setItem(key, created)
+    return created
+  } catch {
+    return createSessionId()
+  }
+}
+
+function formatHistoryClock(createdAt: string): string {
+  const match = /T?(\d{2}:\d{2})/.exec(createdAt ?? '')
+  return match ? match[1] : formatClock()
+}
 
 const messages = ref<ChatMessage[]>([
   {
@@ -54,6 +75,8 @@ const messages = ref<ChatMessage[]>([
   },
 ])
 
+const sessionId = ref(loadSessionId())
+const historyLoading = ref(false)
 const input = ref('')
 const sending = ref(false)
 const recording = ref(false)
@@ -65,7 +88,6 @@ const messageListRef = ref<HTMLElement | null>(null)
 
 let recordTimer: number | undefined
 let transcribeTimer: number | undefined
-let replyTimer: number | undefined
 let playbackTimer: number | undefined
 
 interface CallTimerEntry {
@@ -107,170 +129,113 @@ function clearCallTimers() {
 function clearTimers() {
   if (recordTimer) window.clearInterval(recordTimer)
   if (transcribeTimer) window.clearTimeout(transcribeTimer)
-  if (replyTimer) window.clearTimeout(replyTimer)
   if (playbackTimer) window.clearInterval(playbackTimer)
   clearCallTimers()
 }
 
-function categoryByName(name: string, type: TxType) {
-  return ledger.categories.find((item) => item.name === name && item.type === type)
+async function loadHistory() {
+  historyLoading.value = true
+  try {
+    const rows = await aiApi.history(sessionId.value)
+    if (rows.length > 0) {
+      messages.value = rows.map((row) => ({
+        id: `history-${row.id}`,
+        role: row.role,
+        content: row.content,
+        time: formatHistoryClock(row.createdAt),
+      }))
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载历史对话失败')
+  } finally {
+    historyLoading.value = false
+  }
 }
 
-function pickCategory(text: string): { categoryId: number; type: TxType } {
-  const incomeRules: Array<[RegExp, string]> = [
-    [/(工资|薪水|发薪)/, '工资'],
-    [/(奖金|红包|奖励)/, '奖金'],
-    [/(兼职|外包|副业)/, '兼职'],
-    [/(理财|基金|股票|利息|收益)/, '理财'],
-  ]
-  for (const [pattern, name] of incomeRules) {
-    if (pattern.test(text)) {
-      const category = categoryByName(name, 2) ?? ledger.categories.find((item) => item.type === 2)
-      if (category) return { categoryId: category.id, type: 2 }
-    }
+function toChatDraft(draft: BillDraft, id?: string): ChatDraft {
+  return {
+    ...draft,
+    id: id ?? uid('draft'),
+    amount: Number(draft.amount),
+    remark: draft.remark ?? '',
+    status: 'pending',
   }
-
-  const expenseRules: Array<[RegExp, string]> = [
-    [/(打车|地铁|公交|高铁|机票|加油|停车|交通)/, '交通'],
-    [/(房租|水费|电费|燃气|物业|居住)/, '居住'],
-    [/(电影|游戏|KTV|娱乐|演出|会员)/, '娱乐'],
-    [/(药|医院|看病|体检|医疗)/, '医疗'],
-    [/(购物|淘宝|京东|日用品|衣服|围巾)/, '购物'],
-  ]
-  for (const [pattern, name] of expenseRules) {
-    if (pattern.test(text)) {
-      const category = categoryByName(name, 1) ?? ledger.categories.find((item) => item.type === 1)
-      if (category) return { categoryId: category.id, type: 1 }
-    }
-  }
-
-  const fallback = categoryByName('餐饮', 1) ?? ledger.categories.find((item) => item.type === 1)
-  return { categoryId: fallback?.id ?? 1, type: 1 }
 }
 
-function extractAmount(text: string): number | null {
-  const withUnit = text.match(/(\d+(?:\.\d+)?)\s*(?:元|块|块钱)/)
-  if (withUnit) return Number(withUnit[1])
-  const withVerb = text.match(/(?:花了|用了|消费|支出|收入)\s*(\d+(?:\.\d+)?)/)
-  if (withVerb) return Number(withVerb[1])
+function activePendingDraft(): ChatDraft | null {
+  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
+    const draft = messages.value[index].draft
+    if (draft?.status === 'pending') return draft
+  }
   return null
 }
 
-function buildStatsReply(): string {
-  const monthKey = getMonthKey()
-  const month = Number(monthKey.split('-')[1])
-  let income = 0
-  let expense = 0
-  let count = 0
-  const byCategory = new Map<number, number>()
-
-  for (const bill of ledger.bills) {
-    if (!bill.billTime.startsWith(monthKey)) continue
-    count += 1
-    if (bill.type === 2) {
-      income += bill.amount
-    } else {
-      expense += bill.amount
-      byCategory.set(bill.categoryId, (byCategory.get(bill.categoryId) ?? 0) + bill.amount)
-    }
-  }
-
-  const top = Array.from(byCategory.entries()).sort((a, b) => b[1] - a[1])[0]
-  const topCategory = top ? ledger.getCategory(top[0]) : undefined
-  const topLine = top && topCategory
-    ? `\n其中支出最多的是「${topCategory.icon} ${topCategory.name}」，共 ¥${formatMoney(top[1])}。`
-    : ''
-
-  return `本月（${month} 月）你共记录 ${count} 笔账单：\n• 收入：¥${formatMoney(income)}\n• 支出：¥${formatMoney(expense)}\n• 结余：¥${formatMoney(income - expense)}${topLine}`
-}
-
-function buildAnalysisReply(): string {
-  const monthKey = getMonthKey()
-  const totals = new Map<number, number>()
-  let total = 0
-  for (const bill of ledger.bills) {
-    if (bill.type !== 1 || !bill.billTime.startsWith(monthKey)) continue
-    total += bill.amount
-    totals.set(bill.categoryId, (totals.get(bill.categoryId) ?? 0) + bill.amount)
-  }
-  if (total === 0) return '本月还没有支出记录，先记几笔账单我再来帮你分析吧。'
-
-  const top3 = Array.from(totals.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([categoryId, amount], index) => {
-      const category = ledger.getCategory(categoryId)
-      const percent = ((amount / total) * 100).toFixed(1)
-      return `${index + 1}. ${category?.icon ?? '📦'} ${category?.name ?? '未分类'}：¥${formatMoney(amount)}（${percent}%）`
-    })
-
-  return `本月支出共 ¥${formatMoney(total)}，前三大支出分类为：\n${top3.join('\n')}\n\n整体来看，建议重点关注占比最高的分类，并为它设置更明确的消费计划。`
-}
-
-interface ReplyResult {
-  content: string
-  draft?: ChatDraft
-}
-
-function draftDetailLines(draft: ChatDraft): string {
-  const category = ledger.getCategory(draft.categoryId)
-  return [
-    `分类：${category?.icon ?? '📦'} ${category?.name ?? '未分类'}（${draft.type === 1 ? '支出' : '收入'}）`,
-    `金额：¥${formatMoney(draft.amount)}`,
-    `日期：${draft.billTime}`,
-    `备注：${draft.remark || '无'}`,
-  ].join('\n')
-}
-
-function generateReply(text: string, source: 'text' | 'voice'): ReplyResult {
-  const amount = extractAmount(text)
-  if (amount !== null && amount > 0) {
-    const { categoryId, type } = pickCategory(text)
-    let billTime = formatDate()
-    if (/前天/.test(text)) billTime = daysAgo(2)
-    else if (/昨天/.test(text)) billTime = daysAgo(1)
-
-    const draftSource: BillSource = source === 'voice' ? 3 : 2
-    const draft: ChatDraft = {
-      id: uid('draft'),
-      categoryId,
-      type,
-      amount,
-      billTime,
-      remark: text.replace(/\s+/g, ' ').slice(0, 40),
-      source: draftSource,
-      status: 'pending',
-    }
-
-    return {
-      content: `已生成一笔${type === 1 ? '支出' : '收入'}账单草稿，请确认：\n${draftDetailLines(draft)}\n\n确认无误后回复“确认记账”。`,
-      draft,
-    }
-  }
-
-  if (/(本月|这个月|这月)/.test(text) && /(多少|支出|花了|消费|统计|账单)/.test(text)) {
-    return { content: buildStatsReply() }
-  }
-  if (/(分析|结构|占比|分类)/.test(text)) {
-    return { content: buildAnalysisReply() }
-  }
-  if (/(你好|您好|hello|hi|在吗)/i.test(text)) {
-    return {
-      content: '你好！我可以帮你用一句话记账、查询本月收支，或者分析消费结构。试试对我说“昨天午饭 28 元”。',
-    }
-  }
-
+function toDraftPayload(draft: ChatDraft): BillDraftInput {
   return {
-    content:
-      '我目前可以帮你：\n1. 用一句话生成记账草稿，例如“昨天打车 32 元”；\n2. 查询本月收支，例如“我本月花了多少？”；\n3. 分析消费结构，例如“分析一下我的消费结构”。\n\n换个说法再试试吧。',
+    categoryId: draft.categoryId,
+    type: draft.type,
+    amount: Number(draft.amount),
+    billTime: draft.billTime,
+    remark: draft.remark,
+    source: draft.source,
   }
 }
 
-function sendMessage(textArg?: string, source: 'text' | 'voice' = 'text') {
-  const content = (textArg ?? input.value).trim()
-  if (!content || sending.value || recording.value || transcribing.value) return
+async function requestChat(content: string): Promise<AiChatResponse> {
+  const pending = activePendingDraft()
+  const response = await aiApi.chat({
+    sessionId: sessionId.value,
+    message: content,
+    pendingBill: pending ? toDraftPayload(pending) : null,
+  })
+  if (response.sessionId) sessionId.value = response.sessionId
+  return response
+}
 
-  input.value = ''
+function applyDraftResponse(response: AiChatResponse): ChatDraft | undefined {
+  if (response.savedBill) {
+    const pending = activePendingDraft()
+    if (pending) {
+      pending.status = 'confirmed'
+      pending.categoryId = response.savedBill.categoryId
+      pending.type = response.savedBill.type
+      pending.amount = Number(response.savedBill.amount)
+      pending.billTime = response.savedBill.billTime
+      pending.remark = response.savedBill.remark ?? ''
+      if (response.savedBill.categoryName) pending.categoryName = response.savedBill.categoryName
+    }
+    return undefined
+  }
+
+  if (response.pendingBill) {
+    const pending = activePendingDraft()
+    if (pending) {
+      Object.assign(pending, toChatDraft(response.pendingBill, pending.id))
+      pending.status = 'pending'
+      return undefined
+    }
+    return toChatDraft(response.pendingBill)
+  }
+  return undefined
+}
+
+function appendAssistantMessage(response: AiChatResponse) {
+  const draft = applyDraftResponse(response)
+  messages.value.push({
+    id: uid('assistant'),
+    role: 'assistant',
+    content: response.reply,
+    time: formatClock(),
+    draft,
+  })
+}
+
+async function sendChatTurn(
+  content: string,
+  source: 'text' | 'voice',
+  options: { restoreInput?: boolean; confirmExpected?: boolean } = {},
+): Promise<AiChatResponse | null> {
+  if (sending.value) return null
   sending.value = true
   messages.value.push({
     id: uid('user'),
@@ -281,37 +246,55 @@ function sendMessage(textArg?: string, source: 'text' | 'voice' = 'text') {
   })
   scrollToBottom()
 
-  replyTimer = window.setTimeout(() => {
-    const reply = generateReply(content, source)
-    messages.value.push({
-      id: uid('assistant'),
-      role: 'assistant',
-      content: reply.content,
-      time: formatClock(),
-      draft: reply.draft,
-    })
+  try {
+    const response = await requestChat(content)
+    appendAssistantMessage(response)
+    if (options.confirmExpected) {
+      if (response.savedBill) {
+        ElMessage.success('已确认，账单成功入账')
+      } else {
+        ElMessage.warning('助手尚未完成保存，请根据回复确认草稿后重试')
+      }
+    }
+    return response
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'AI 服务暂时不可用，请稍后重试')
+    if (options.restoreInput && source === 'text') input.value = content
+    return null
+  } finally {
     sending.value = false
     scrollToBottom()
-  }, 650)
+  }
 }
 
-function confirmDraft(draft: ChatDraft) {
-  if (draft.status !== 'pending') return
-  ledger.addBill({
-    categoryId: draft.categoryId,
-    type: draft.type,
-    amount: draft.amount,
-    billTime: draft.billTime,
-    remark: draft.remark,
-    source: draft.source,
-  })
-  draft.status = 'confirmed'
-  ElMessage.success('已确认，账单成功入账')
+async function sendMessage(textArg?: string, source: 'text' | 'voice' = 'text') {
+  const content = (textArg ?? input.value).trim()
+  if (!content || sending.value || recording.value || transcribing.value) return
+  input.value = ''
+  await sendChatTurn(content, source, { restoreInput: source === 'text' })
+}
+
+async function confirmDraft(draft: ChatDraft) {
+  if (draft.status !== 'pending' || sending.value || recording.value || transcribing.value) return
+  await sendChatTurn('确认记账', 'text', { confirmExpected: true })
 }
 
 function cancelDraft(draft: ChatDraft) {
   if (draft.status !== 'pending') return
   draft.status = 'cancelled'
+  ElMessage.info('已取消待确认草稿')
+}
+
+function draftCategoryName(draft: ChatDraft): string {
+  return ledger.getCategory(draft.categoryId)?.name ?? draft.categoryName ?? '未分类'
+}
+
+function draftCategoryIcon(draft: ChatDraft): string {
+  return ledger.getCategory(draft.categoryId)?.icon ?? '📦'
+}
+
+function draftCategoryColor(draft: ChatDraft): string {
+  return ledger.getCategory(draft.categoryId)?.color ?? '#94a3b8'
 }
 
 function draftStatusLabel(status: ChatDraft['status']): string {
@@ -361,7 +344,7 @@ function finishRecording() {
   transcribeTimer = window.setTimeout(() => {
     transcribing.value = false
     input.value = '昨天午饭花了 28 元'
-    ElMessage.info('原型演示：已填入模拟语音转写文本')
+    ElMessage.info('已填入模拟语音转写文本（语音识别暂未接入）')
   }, 900)
 }
 
@@ -548,22 +531,80 @@ function runCallTurn() {
   later(emitNextChunk, 350)
 }
 
-function buildCallReply(text: string): ReplyResult {
-  const isConfirm = /(确认|确定|对的|没问题|是的|就这样)/.test(text) && extractAmount(text) === null
-  if (isConfirm) {
-    const pendingMessage = [...messages.value].reverse().find((item) => item.draft?.status === 'pending')
-    const draft = pendingMessage?.draft
-    if (draft) {
-      // 语音确认直接入账，无需再手动点击确认
-      const details = draftDetailLines(draft)
-      confirmDraft(draft)
-      return {
-        content: `已确认入账，本次记录内容：\n${details}`,
+async function requestCallTurn(text: string) {
+  try {
+    const response = await requestChat(text)
+    if (!callActive.value) {
+      appendAssistantMessage(response)
+      scrollToBottom()
+      return
+    }
+    const newDraft = applyDraftResponse(response)
+    callDraft.value = response.savedBill ? null : newDraft ?? activePendingDraft()
+    const full = response.reply
+    callAssistantText.value = ''
+    callPhase.value = 'speaking'
+
+    const duration = Math.max(2400, Math.min(5600, full.length * 45))
+    callTtsStartedAt = Date.now()
+
+    const tick = () => {
+      const ratio = Math.min(1, (Date.now() - callTtsStartedAt) / duration)
+      callStreamProgress.value = ratio * 100
+      callAssistantText.value = full.slice(0, Math.max(1, Math.ceil(full.length * ratio)))
+      scrollCallTranscript()
+
+      if (ratio < 1) {
+        later(tick, 60)
+        return
+      }
+
+      callStreamProgress.value = 100
+      callAssistantText.value = full
+      messages.value.push({
+        id: uid('assistant'),
+        role: 'assistant',
+        content: full,
+        time: formatClock(),
+        draft: newDraft,
+      })
+      scrollToBottom()
+      callAssistantText.value = ''
+      callDraft.value = null
+      callStreamProgress.value = 0
+
+      // 自动承接下一轮对话（继续聆听下一句）；最后一句后停留在聆听状态
+      callTurnIndex.value += 1
+      callPhase.value = 'listening'
+      callPartialText.value = ''
+      if (callTurnIndex.value < callScripts.length) {
+        callAutoPending.value = true
+        scrollCallTranscript()
+        later(() => {
+          runCallTurn()
+        }, 1000)
+      } else {
+        callTurnIndex.value = 0
+        callAutoPending.value = false
+        callEngaged.value = false
+        scrollCallTranscript()
       }
     }
-    return { content: '当前没有待确认的账单草稿。可以先用一句话说一笔收支，例如“昨天午饭花了 28 元”。' }
+
+    tick()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'AI 服务暂时不可用，请稍后重试')
+    if (!callActive.value) return
+    callPhase.value = 'speaking'
+    callAssistantText.value = '抱歉，AI 服务暂时不可用，请稍后重试。'
+    callDraft.value = null
+    later(() => {
+      callAssistantText.value = ''
+      callPhase.value = 'listening'
+      callEngaged.value = false
+      callAutoPending.value = false
+    }, 1800)
   }
-  return generateReply(text, 'voice')
 }
 
 function handleCallUtterance(text: string) {
@@ -587,59 +628,7 @@ function handleCallUtterance(text: string) {
     scrollCallTranscript()
 
     later(() => {
-      const reply = buildCallReply(text)
-      const full = reply.content
-      callDraft.value = reply.draft ?? null
-      callAssistantText.value = ''
-      callPhase.value = 'speaking'
-
-      const duration = Math.max(2400, Math.min(5600, full.length * 45))
-      callTtsStartedAt = Date.now()
-
-      const tick = () => {
-        const ratio = Math.min(1, (Date.now() - callTtsStartedAt) / duration)
-        callStreamProgress.value = ratio * 100
-        callAssistantText.value = full.slice(0, Math.max(1, Math.ceil(full.length * ratio)))
-        scrollCallTranscript()
-
-        if (ratio < 1) {
-          later(tick, 60)
-          return
-        }
-
-        callStreamProgress.value = 100
-        callAssistantText.value = full
-        messages.value.push({
-          id: uid('assistant'),
-          role: 'assistant',
-          content: full,
-          time: formatClock(),
-          draft: reply.draft,
-        })
-        scrollToBottom()
-        callAssistantText.value = ''
-        callDraft.value = null
-        callStreamProgress.value = 0
-
-        // 自动承接下一轮对话（继续聆听下一句）；最后一句后停留在聆听状态
-        callTurnIndex.value += 1
-        callPhase.value = 'listening'
-        callPartialText.value = ''
-        if (callTurnIndex.value < callScripts.length) {
-          callAutoPending.value = true
-          scrollCallTranscript()
-          later(() => {
-            runCallTurn()
-          }, 1000)
-        } else {
-          callTurnIndex.value = 0
-          callAutoPending.value = false
-          callEngaged.value = false
-          scrollCallTranscript()
-        }
-      }
-
-      tick()
+      void requestCallTurn(text)
     }, 800)
   }, 800)
 }
@@ -727,11 +716,17 @@ function endCall() {
   scrollToBottom()
 }
 
-onMounted(() => {
+onMounted(async () => {
+  try {
+    await ledger.fetchCategories(true)
+  } catch {
+    // 分类加载失败不阻塞对话，草稿卡片使用后端返回的分类名兜底
+  }
+  await loadHistory()
   const q = route.query.q
   if (typeof q === 'string' && q.trim()) {
-    router.replace({ path: '/assistant' })
-    window.setTimeout(() => sendMessage(q, 'text'), 220)
+    await router.replace({ path: '/assistant' })
+    void sendMessage(q, 'text')
   }
 })
 
@@ -750,7 +745,7 @@ onBeforeUnmount(() => {
           </div>
           <div>
             <strong>SmartLedger 记账助手</strong>
-            <span><i class="online-dot"></i>在线 · 原型演示模式</span>
+            <span><i class="online-dot"></i>在线 · 后端 AI 服务</span>
           </div>
         </div>
         <el-button
@@ -766,7 +761,7 @@ onBeforeUnmount(() => {
       </header>
 
       <template v-if="!callActive">
-      <div ref="messageListRef" class="message-list">
+      <div ref="messageListRef" v-loading="historyLoading" class="message-list">
         <div class="day-divider"><span>今天</span></div>
 
         <div v-for="msg in messages" :key="msg.id" class="message-row" :class="msg.role">
@@ -813,12 +808,12 @@ onBeforeUnmount(() => {
                 <div class="draft-category">
                   <span
                     class="draft-icon"
-                    :style="{ background: `${ledger.getCategory(msg.draft.categoryId)?.color ?? '#94a3b8'}1f` }"
+                    :style="{ background: `${draftCategoryColor(msg.draft)}1f` }"
                   >
-                    {{ ledger.getCategory(msg.draft.categoryId)?.icon ?? '📦' }}
+                    {{ draftCategoryIcon(msg.draft) }}
                   </span>
                   <div>
-                    <strong>{{ ledger.getCategory(msg.draft.categoryId)?.name ?? '未分类' }}</strong>
+                    <strong>{{ draftCategoryName(msg.draft) }}</strong>
                     <small>{{ msg.draft.type === 1 ? '支出' : '收入' }} · {{ SOURCE_LABEL[msg.draft.source] }}</small>
                   </div>
                 </div>
@@ -833,7 +828,12 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="msg.draft.status === 'pending'" class="draft-actions">
-                <el-button type="primary" :icon="CircleCheck" @click="confirmDraft(msg.draft)">
+                <el-button
+                  type="primary"
+                  :icon="CircleCheck"
+                  :disabled="sending"
+                  @click="confirmDraft(msg.draft)"
+                >
                   确认记账
                 </el-button>
                 <el-button :icon="Close" @click="cancelDraft(msg.draft)">取消</el-button>
@@ -943,8 +943,8 @@ onBeforeUnmount(() => {
                 <p>{{ msg.content }}</p>
                 <div v-if="msg.draft" class="call-draft-chip" :class="msg.draft.status">
                   <span>
-                    {{ callDraftStatusLabel(msg.draft.status) }} · {{ ledger.getCategory(msg.draft.categoryId)?.icon }}
-                    {{ ledger.getCategory(msg.draft.categoryId)?.name }} · {{ msg.draft.billTime }}
+                    {{ callDraftStatusLabel(msg.draft.status) }} · {{ draftCategoryIcon(msg.draft) }}
+                    {{ draftCategoryName(msg.draft) }} · {{ msg.draft.billTime }}
                   </span>
                   <strong :class="msg.draft.type === 2 ? 'money-income' : 'money-expense'">
                     {{ msg.draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(msg.draft.amount) }}
@@ -982,8 +982,8 @@ onBeforeUnmount(() => {
               </p>
               <div v-if="callDraft" class="call-draft-chip">
                 <span>
-                  待确认草稿 · {{ ledger.getCategory(callDraft.categoryId)?.icon }}
-                  {{ ledger.getCategory(callDraft.categoryId)?.name }} · {{ callDraft.billTime }}
+                  待确认草稿 · {{ draftCategoryIcon(callDraft) }}
+                  {{ draftCategoryName(callDraft) }} · {{ callDraft.billTime }}
                 </span>
                 <strong :class="callDraft.type === 2 ? 'money-income' : 'money-expense'">
                   {{ callDraft.type === 2 ? '+' : '-' }}¥{{ formatMoney(callDraft.amount) }}
@@ -1020,7 +1020,7 @@ onBeforeUnmount(() => {
         </div>
 
         <p class="call-footnote">
-          仿实时通话原型：流式语音识别 → 停顿检测 → 分析 / 记录 → 流式语音播报；支持多轮承接与语音确认草稿（当前为模拟）
+          仿实时通话交互：流式转写与播报为界面模拟，对话、工具调用与草稿确认已接入后端 AI 服务
         </p>
       </div>
     </section>
@@ -1078,8 +1078,8 @@ onBeforeUnmount(() => {
       </section>
 
       <section class="prototype-note">
-        <strong>原型说明</strong>
-        <p>当前回复由本地规则模拟，用于验证界面与交互流程；正式版本所有模型请求均由后端统一代理。</p>
+        <strong>接入说明</strong>
+        <p>对话、工具调用、草稿确认与会话历史已接入后端；语音识别与语音播报暂为界面模拟。</p>
       </section>
     </aside>
 
