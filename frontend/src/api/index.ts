@@ -134,6 +134,35 @@ export interface AiChatStreamHandlers {
   onToken?: (token: string) => void
 }
 
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
+/**
+ * 仅对建立流式响应前的代理/连接错误做一次重试。
+ * 一旦响应开始返回 SSE 数据，后续错误不再重试，避免重复执行记账等副作用。
+ */
+async function fetchStreamWithRetry(input: string, init: RequestInit): Promise<Response> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(input, init)
+      if (attempt === 0 && [502, 503, 504].includes(response.status)) {
+        await wait(300)
+        continue
+      }
+      return response
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error
+      if (attempt === 0) {
+        await wait(300)
+        continue
+      }
+      throw error
+    }
+  }
+  throw new ApiError('无法连接后端服务，请确认服务已启动', -1)
+}
+
 export const aiApi = {
   chat(payload: AiChatRequest): Promise<AiChatResponse> {
     return request<AiChatResponse>({
@@ -149,7 +178,7 @@ export const aiApi = {
     const timeout = window.setTimeout(() => controller.abort(), 120000)
     try {
       const token = tokenStorage.get()
-      const response = await fetch(apiUrl('/ai/chat/stream'), {
+      const response = await fetchStreamWithRetry(apiUrl('/ai/chat/stream'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
