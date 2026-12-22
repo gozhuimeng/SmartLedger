@@ -36,6 +36,11 @@ export default defineConfig({
         changeOrigin: true,
         agent: proxyAgent,
         configure: (proxy) => {
+          // 浏览器通过局域网 IP / 域名访问 Vite 时，开发代理与页面同源，不需要后端 CORS；
+          // 移除 Origin，避免局域网来源不在默认 CORS 白名单时被后端直接拒绝为 403。
+          proxy.on('proxyReq', (proxyReq) => {
+            proxyReq.removeHeader('origin')
+          })
           proxy.on('error', (error) => {
             console.error(`[vite-proxy] ${error.message}`)
           })
