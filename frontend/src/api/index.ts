@@ -143,18 +143,18 @@ function wait(ms: number): Promise<void> {
  * 一旦响应开始返回 SSE 数据，后续错误不再重试，避免重复执行记账等副作用。
  */
 async function fetchStreamWithRetry(input: string, init: RequestInit): Promise<Response> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const response = await fetch(input, init)
-      if (attempt === 0 && [502, 503, 504].includes(response.status)) {
-        await wait(300)
+      if (attempt < 2 && [502, 503, 504].includes(response.status)) {
+        await wait(400)
         continue
       }
       return response
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error
-      if (attempt === 0) {
-        await wait(300)
+      if (attempt < 2) {
+        await wait(400)
         continue
       }
       throw error
