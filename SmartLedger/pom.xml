@@ -65,11 +65,11 @@
 			<artifactId>mysql-connector-j</artifactId>
 			<scope>runtime</scope>
 		</dependency>
-		<!-- Local development and tests can run without an external MySQL instance -->
+		<!-- H2 仅用于自动化测试，开发和运行环境使用 MySQL -->
 		<dependency>
 			<groupId>com.h2database</groupId>
 			<artifactId>h2</artifactId>
-			<scope>runtime</scope>
+			<scope>test</scope>
 		</dependency>
 
 		<!-- Spring AI: OpenAI-compatible LLM, TTS (speech) and ASR (transcription) -->

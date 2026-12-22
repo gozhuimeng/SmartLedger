@@ -1,16 +1,17 @@
 spring:
   datasource:
-    url: jdbc:h2:mem:smart_ledger;MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;DB_CLOSE_DELAY=-1
-    driver-class-name: org.h2.Driver
-    username: sa
-    password:
+    # 本地数据库凭据通过 DB_PASSWORD 环境变量传入，不写入仓库
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/app_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${DB_USERNAME:zephyr}
+    password: ${DB_PASSWORD:}
   sql:
     init:
-      mode: always
+      mode: ${DB_INIT_MODE:always}
       encoding: UTF-8
       schema-locations: classpath:db/schema.sql
-      data-locations: classpath:db/data.sql
-      continue-on-error: true
+      data-locations: classpath:db/data.sql,classpath:db/dev-data.sql
+      continue-on-error: false
 
 logging:
   level:
