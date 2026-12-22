@@ -6,6 +6,8 @@ import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -52,17 +54,18 @@ public class LedgerTools {
 
 	private final Consumer<AiProgressEvent> progressListener;
 
-	private BillDraftResponse pendingBill;
+	private final List<BillDraftResponse> pendingBills = new ArrayList<>();
 
-	private BillResponse savedBill;
+	private final List<BillResponse> savedBills = new ArrayList<>();
 
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
 			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft) {
-		this(userId, statsService, billService, categoryMapper, objectMapper, initialDraft, null);
+		this(userId, statsService, billService, categoryMapper, objectMapper,
+				initialDraft == null ? List.of() : List.of(initialDraft), null);
 	}
 
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
-			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft,
+			CategoryMapper categoryMapper, ObjectMapper objectMapper, List<BillDraftResponse> initialDrafts,
 			Consumer<AiProgressEvent> progressListener) {
 		this.userId = userId;
 		this.statsService = statsService;
@@ -70,9 +73,26 @@ public class LedgerTools {
 		this.categoryMapper = categoryMapper;
 		this.objectMapper = objectMapper;
 		this.progressListener = progressListener;
-		boolean validInitialDraft = initialDraft != null && initialDraft.categoryId() != null
-				&& initialDraft.type() != null && initialDraft.amount() != null && initialDraft.billTime() != null;
-		this.pendingBill = validInitialDraft ? initialDraft : null;
+		if (initialDrafts != null) {
+			for (BillDraftResponse draft : initialDrafts) {
+				if (validDraft(draft) && this.pendingBills.stream().noneMatch((existing) -> sameDraft(existing, draft))) {
+					this.pendingBills.add(draft);
+				}
+			}
+		}
+	}
+
+	private boolean validDraft(BillDraftResponse draft) {
+		return draft != null && draft.categoryId() != null && draft.type() != null && draft.amount() != null
+				&& draft.billTime() != null;
+	}
+
+	private boolean sameDraft(BillDraftResponse a, BillDraftResponse b) {
+		return java.util.Objects.equals(a.categoryId(), b.categoryId())
+				&& java.util.Objects.equals(a.type(), b.type())
+				&& a.amount().compareTo(b.amount()) == 0
+				&& java.util.Objects.equals(a.billTime(), b.billTime())
+				&& java.util.Objects.equals(a.remark() == null ? "" : a.remark(), b.remark() == null ? "" : b.remark());
 	}
 
 	private void reportProgress(String message) {
@@ -88,11 +108,19 @@ public class LedgerTools {
 	}
 
 	public BillDraftResponse getPendingBill() {
-		return this.pendingBill;
+		return this.pendingBills.isEmpty() ? null : this.pendingBills.get(this.pendingBills.size() - 1);
+	}
+
+	public List<BillDraftResponse> getPendingBills() {
+		return List.copyOf(this.pendingBills);
 	}
 
 	public BillResponse getSavedBill() {
-		return this.savedBill;
+		return this.savedBills.isEmpty() ? null : this.savedBills.get(this.savedBills.size() - 1);
+	}
+
+	public List<BillResponse> getSavedBills() {
+		return List.copyOf(this.savedBills);
 	}
 
 	@Tool(name = "listCategories",
@@ -182,7 +210,7 @@ public class LedgerTools {
 	}
 
 	@Tool(name = "createBillDraft",
-			description = "根据用户的自然语言记账意图生成新的待确认账单草稿。只生成草稿，不写入数据库。用户表达记账/收入/支出意图时必须调用本工具，然后提示用户确认后再由用户确认入账。如果已有草稿需要修改，请使用 updateBillDraft。")
+			description = "根据用户的自然语言记账意图生成一笔待确认账单草稿。只生成草稿，不写入数据库。用户一次描述多笔账单时，可多次调用本工具同时生成多笔草稿，不要只生成一笔后让用户先确认再生成下一笔。用户表达记账/收入/支出意图时必须调用本工具，然后提示用户确认后再由用户确认入账。已有草稿需要修改时，请使用 updateBillDraft。")
 	public String createBillDraft(
 			@ToolParam(description = "分类 id，可从 listCategories 的返回中选取", required = true) Long categoryId,
 			@ToolParam(description = "收支类型：1=支出，2=收入", required = true) Integer type,
@@ -223,8 +251,11 @@ public class LedgerTools {
 
 			BillDraftResponse draft = new BillDraftResponse(category.getId(), category.getName(), type,
 					amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
-			this.pendingBill = draft;
-			return toJson(Map.of("success", true, "draft", draftForModel(draft)));
+			if (this.pendingBills.stream().noneMatch((existing) -> sameDraft(existing, draft))) {
+				this.pendingBills.add(draft);
+			}
+			return toJson(Map.of("success", true, "draft", draftForModel(draft), "pendingCount",
+					this.pendingBills.size()));
 		}
 		catch (DateTimeParseException ex) {
 			return error("日期格式应为 yyyy-MM-dd");
@@ -235,7 +266,7 @@ public class LedgerTools {
 	}
 
 	@Tool(name = "updateBillDraft",
-			description = "修改当前待确认账单草稿的指定字段，未传入的字段保持不变。仅修改草稿，不写入数据库。已有草稿时用户要求改金额、分类、日期、备注或收支类型，必须调用本工具。")
+			description = "修改最近一笔待确认账单草稿的指定字段，未传入的字段保持不变。仅修改草稿，不写入数据库。已有草稿时用户要求改金额、分类、日期、备注或收支类型，必须调用本工具。")
 	public String updateBillDraft(
 			@ToolParam(description = "新的分类 id；不传则保持当前分类不变", required = false) Long categoryId,
 			@ToolParam(description = "新的收支类型：1=支出，2=收入；不传则保持不变，若仅修改分类会自动匹配分类类型",
@@ -244,7 +275,7 @@ public class LedgerTools {
 			@ToolParam(description = "新的账单日期 yyyy-MM-dd；不传则保持不变", required = false) String billTime,
 			@ToolParam(description = "新的备注；不传则保持不变，可传空字符串清空备注", required = false) String remark) {
 		reportProgress("正在修改账单草稿…");
-		BillDraftResponse current = this.pendingBill;
+		BillDraftResponse current = getPendingBill();
 		if (current == null) {
 			return error("当前没有待确认的账单草稿，请先调用 createBillDraft 生成草稿");
 		}
@@ -297,8 +328,9 @@ public class LedgerTools {
 
 			BillDraftResponse updated = new BillDraftResponse(category.getId(), category.getName(), nextType,
 					nextAmount.setScale(2, RoundingMode.HALF_UP), nextDate, nextRemark, 2);
-			this.pendingBill = updated;
-			return toJson(Map.of("success", true, "draft", draftForModel(updated)));
+			this.pendingBills.set(this.pendingBills.size() - 1, updated);
+			return toJson(Map.of("success", true, "draft", draftForModel(updated), "pendingCount",
+					this.pendingBills.size()));
 		}
 		catch (DateTimeParseException ex) {
 			return error("日期格式应为 yyyy-MM-dd");
@@ -309,20 +341,34 @@ public class LedgerTools {
 	}
 
 	@Tool(name = "confirmBillDraft",
-			description = "将当前待确认账单草稿保存为真实账单并写入数据库。只有在用户明确确认草稿（如“确认”“没问题”“就按这个记”）后才能调用；保存成功后会清空当前草稿。没有草稿或用户未确认时不得调用。")
-	public String confirmBillDraft() {
+			description = "将待确认账单草稿保存为真实账单并写入数据库。用户明确确认草稿（如“确认”“没问题”“就按这个记”）后才能调用。不传 categoryId 和 amount 时保存全部待确认草稿；传入时只保存匹配的草稿。保存成功后移除已保存的草稿。没有草稿或用户未确认时不得调用。")
+	public String confirmBillDraft(
+			@ToolParam(description = "只确认该分类 id 的草稿；不传表示不限制分类", required = false) Long categoryId,
+			@ToolParam(description = "只确认该金额的草稿；不传表示不限制金额", required = false) BigDecimal amount) {
 		reportProgress("正在保存账单…");
-		if (this.pendingBill == null) {
+		if (this.pendingBills.isEmpty()) {
 			return error("当前没有待确认的账单草稿");
 		}
-		BillDraftResponse draft = this.pendingBill;
+		List<BillDraftResponse> targets = this.pendingBills.stream()
+			.filter((draft) -> (categoryId == null || categoryId.equals(draft.categoryId()))
+					&& (amount == null || amount.compareTo(draft.amount()) == 0))
+			.sorted(Comparator.comparing(BillDraftResponse::billTime))
+			.toList();
+		if (targets.isEmpty()) {
+			return error("没有匹配的待确认账单草稿");
+		}
 		try {
-			BillRequest request = new BillRequest(draft.categoryId(), draft.type(), draft.amount(), draft.billTime(),
-					draft.remark(), 2);
-			BillResponse saved = this.billService.create(this.userId, request);
-			this.savedBill = saved;
-			this.pendingBill = null;
-			return toJson(Map.of("success", true, "message", "草稿已保存为账单", "bill", billForModel(saved)));
+			List<Map<String, Object>> savedForModel = new ArrayList<>();
+			for (BillDraftResponse draft : targets) {
+				BillRequest request = new BillRequest(draft.categoryId(), draft.type(), draft.amount(), draft.billTime(),
+						draft.remark(), 2);
+				BillResponse saved = this.billService.create(this.userId, request);
+				this.savedBills.add(saved);
+				this.pendingBills.removeIf((existing) -> sameDraft(existing, draft));
+				savedForModel.add(billForModel(saved));
+			}
+			return toJson(Map.of("success", true, "message", "草稿已保存为账单", "bills", savedForModel, "bill",
+					savedForModel.get(0), "pendingCount", this.pendingBills.size()));
 		}
 		catch (RuntimeException ex) {
 			return error(ex);

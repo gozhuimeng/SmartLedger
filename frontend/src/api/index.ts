@@ -3,6 +3,7 @@ import { tokenStorage } from '@/utils/storage'
 import type {
   AiChatRequest,
   AiChatResponse,
+  AiHistoryPage,
   AiProgressEvent,
   ApiResult,
   AuthResponse,
@@ -286,6 +287,17 @@ export const aiApi = {
     return request<ChatHistoryMessage[]>({
       url: '/ai/chat/history',
       params: { sessionId },
+    })
+  },
+
+  historyPage(params: { sessionId?: string; limit?: number; beforeId?: number | null }): Promise<AiHistoryPage> {
+    return request<AiHistoryPage>({
+      url: '/ai/chat/history/page',
+      params: {
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        ...(params.limit ? { limit: params.limit } : {}),
+        ...(params.beforeId ? { beforeId: params.beforeId } : {}),
+      },
     })
   },
 }

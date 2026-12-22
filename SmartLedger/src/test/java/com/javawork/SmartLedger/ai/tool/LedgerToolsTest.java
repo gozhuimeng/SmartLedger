@@ -19,6 +19,7 @@ import com.javawork.SmartLedger.service.BillService;
 import com.javawork.SmartLedger.service.CategoryService;
 import com.javawork.SmartLedger.service.StatsService;
 import com.javawork.SmartLedger.vo.AiProgressEvent;
+import com.javawork.SmartLedger.vo.BillDraftResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -49,7 +50,7 @@ class LedgerToolsTest {
 		Category salary = preset("工资", 2);
 		List<AiProgressEvent> progressEvents = new ArrayList<>();
 		LedgerTools tools = new LedgerTools(999L, this.statsService, this.billService, this.categoryMapper,
-				this.objectMapper, null, progressEvents::add);
+				this.objectMapper, List.<BillDraftResponse>of(), progressEvents::add);
 
 		// 没有草稿时不能修改
 		assertThat(tools.updateBillDraft(null, null, new BigDecimal("30"), null, null))
@@ -94,7 +95,7 @@ class LedgerToolsTest {
 		assertThat(tools.listCategories()).doesNotContain("icon").doesNotContain("color").doesNotContain("preset");
 
 		// 用户确认后保存为真实账单，草稿清空，且不能重复保存
-		assertThat(tools.confirmBillDraft()).contains("\"success\":true");
+		assertThat(tools.confirmBillDraft(null, null)).contains("\"success\":true");
 		assertThat(tools.getPendingBill()).isNull();
 		assertThat(tools.getSavedBill()).isNotNull();
 		assertThat(tools.getSavedBill().categoryName()).isEqualTo("工资");
@@ -102,9 +103,45 @@ class LedgerToolsTest {
 		assertThat(tools.getSavedBill().amount()).isEqualByComparingTo("30.00");
 		assertThat(tools.getSavedBill().source()).isEqualTo(2);
 		assertThat(tools.getSavedBill().remark()).isEmpty();
-		assertThat(tools.confirmBillDraft()).contains("\"success\":false");
+		assertThat(tools.confirmBillDraft(null, null)).contains("\"success\":false");
 		assertThat(progressEvents).extracting(AiProgressEvent::message)
 			.contains("正在记录账单草稿…", "正在修改账单草稿…", "正在保存账单…");
+	}
+
+	@Test
+	void multipleBillDraftsCanBeConfirmedTogetherOrSelectively() {
+		this.categoryService.provisionPresetCategories(998L);
+		Category food = this.categoryMapper.selectOne(new LambdaQueryWrapper<Category>()
+			.eq(Category::getUserId, 998L)
+			.eq(Category::getName, "餐饮")
+			.eq(Category::getType, 1));
+		Category transport = this.categoryMapper.selectOne(new LambdaQueryWrapper<Category>()
+			.eq(Category::getUserId, 998L)
+			.eq(Category::getName, "交通")
+			.eq(Category::getType, 1));
+		LedgerTools tools = new LedgerTools(998L, this.statsService, this.billService, this.categoryMapper,
+				this.objectMapper, List.<BillDraftResponse>of(), null);
+
+		assertThat(tools.createBillDraft(food.getId(), 1, new BigDecimal("12.50"), "2026-12-22", "早餐"))
+			.contains("\"success\":true");
+		assertThat(tools.createBillDraft(transport.getId(), 1, new BigDecimal("8.00"), "2026-12-22", "地铁"))
+			.contains("\"success\":true");
+		assertThat(tools.getPendingBills()).hasSize(2);
+		assertThat(tools.createBillDraft(food.getId(), 1, new BigDecimal("12.50"), "2026-12-22", "早餐"))
+			.contains("\"success\":true");
+		assertThat(tools.getPendingBills()).hasSize(2);
+
+		// 只确认其中一笔，另一笔保持待确认
+		assertThat(tools.confirmBillDraft(transport.getId(), null)).contains("\"success\":true");
+		assertThat(tools.getPendingBills()).hasSize(1);
+		assertThat(tools.getPendingBills().get(0).categoryId()).isEqualTo(food.getId());
+		assertThat(tools.getSavedBills()).hasSize(1);
+		assertThat(tools.getSavedBills().get(0).categoryName()).isEqualTo("交通");
+
+		// 不传筛选条件时一次性保存剩余全部草稿
+		assertThat(tools.confirmBillDraft(null, null)).contains("\"success\":true");
+		assertThat(tools.getPendingBills()).isEmpty();
+		assertThat(tools.getSavedBills()).hasSize(2);
 	}
 
 	private Category preset(String name, int type) {

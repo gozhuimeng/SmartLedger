@@ -85,7 +85,7 @@ public class SecurityConfig {
 			.httpBasic(AbstractHttpConfigurer::disable)
 			.sessionManagement((session) -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
 			.authorizeHttpRequests((auth) -> auth
-				.requestMatchers("/api/auth/register", "/api/auth/login", "/api/health", "/error")
+				.requestMatchers("/api/auth/register", "/api/auth/login", "/api/health", "/error", "/ws/**")
 				.permitAll()
 				.anyRequest()
 				.authenticated())

@@ -30,6 +30,7 @@ import com.javawork.SmartLedger.security.SecurityUtils;
 import com.javawork.SmartLedger.service.AiChatService;
 import com.javawork.SmartLedger.vo.AiChatResponse;
 import com.javawork.SmartLedger.vo.AiProgressEvent;
+import com.javawork.SmartLedger.vo.ChatHistoryPageResponse;
 import com.javawork.SmartLedger.vo.ChatMessageResponse;
 
 @RestController
@@ -121,6 +122,14 @@ public class AiController {
 	public Result<List<ChatMessageResponse>> history(@AuthenticationPrincipal Jwt jwt,
 			@RequestParam String sessionId) {
 		return Result.ok(this.aiChatService.history(SecurityUtils.currentUserId(jwt), sessionId));
+	}
+
+	@GetMapping("/chat/history/page")
+	public Result<ChatHistoryPageResponse> historyPage(@AuthenticationPrincipal Jwt jwt,
+			@RequestParam(required = false) String sessionId,
+			@RequestParam(defaultValue = "20") int limit,
+			@RequestParam(required = false) Long beforeId) {
+		return Result.ok(this.aiChatService.historyPage(SecurityUtils.currentUserId(jwt), sessionId, limit, beforeId));
 	}
 
 }

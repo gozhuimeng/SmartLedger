@@ -10,16 +10,14 @@ import {
   MagicStick,
   Microphone,
   Promotion,
-  Setting,
-  VideoPause,
-  VideoPlay,
 } from '@element-plus/icons-vue'
 
 import { aiApi } from '@/api'
+import { VoiceClient, type VoiceServerEvent } from '@/audio/voice-client'
 import { useLedgerStore } from '@/stores/ledger'
-import { useUserStore } from '@/stores/user'
-import type { AiChatResponse, AiProgressEvent, BillDraft, BillDraftInput } from '@/types'
+import type { AiChatResponse, AiProgressEvent, Bill, BillDraft, BillDraftInput } from '@/types'
 import { SOURCE_LABEL, formatClock, formatMoney } from '@/utils/format'
+import { tokenStorage } from '@/utils/storage'
 
 interface ChatDraft extends BillDraft {
   id: string
@@ -32,33 +30,15 @@ interface ChatMessage {
   content: string
   time: string
   source?: 'text' | 'voice'
-  draft?: ChatDraft
+  drafts?: ChatDraft[]
+  /** 该轮响应后服务端返回的入账账单/待确认草稿，用于重放草稿卡片状态 */
+  savedBillsMeta?: Bill[]
+  pendingBillsMeta?: BillDraft[]
 }
 
 const route = useRoute()
 const router = useRouter()
 const ledger = useLedgerStore()
-const userStore = useUserStore()
-
-function createSessionId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
-  }
-  return `session-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-}
-
-function loadSessionId(): string {
-  const key = `smartledger:ai-session:${userStore.profile?.id ?? 'anonymous'}`
-  try {
-    const existing = localStorage.getItem(key)
-    if (existing) return existing
-    const created = createSessionId()
-    localStorage.setItem(key, created)
-    return created
-  } catch {
-    return createSessionId()
-  }
-}
 
 function formatHistoryClock(createdAt: string): string {
   const match = /T?(\d{2}:\d{2})/.exec(createdAt ?? '')
@@ -75,7 +55,12 @@ const messages = ref<ChatMessage[]>([
   },
 ])
 
-const sessionId = ref(loadSessionId())
+const MESSAGE_PAGE_SIZE = 20
+const hasMoreHistory = ref(false)
+const historyNextBeforeId = ref<number | null>(null)
+const loadingOlderMessages = ref(false)
+
+const sessionId = ref('')
 const historyLoading = ref(false)
 const input = ref('')
 const sending = ref(false)
@@ -87,27 +72,7 @@ const assistantStageDetail = computed(() => {
   if (assistantStage.value === 'finalizing') return '已获取结果，正在整理回复内容…'
   return '正在理解你的问题并决定下一步操作…'
 })
-const recording = ref(false)
-const recordingSeconds = ref(0)
-const transcribing = ref(false)
-const playingId = ref<string | null>(null)
-const playbackProgress = ref(0)
 const messageListRef = ref<HTMLElement | null>(null)
-
-let recordTimer: number | undefined
-let transcribeTimer: number | undefined
-let playbackTimer: number | undefined
-
-interface CallTimerEntry {
-  fn: () => void
-  remaining: number
-  runAt: number
-  id: number
-}
-
-let callTimers: CallTimerEntry[] = []
-let callTtsStartedAt = 0
-let callPausedAt: number | null = null
 
 const quickPrompts = [
   '我本月花了多少？',
@@ -127,65 +92,197 @@ function scrollToBottom() {
   })
 }
 
-function clearCallTimers() {
-  callTimers.forEach((entry) => {
-    if (entry.id) window.clearTimeout(entry.id)
-  })
-  callTimers = []
+async function loadOlderMessages() {
+  const el = messageListRef.value
+  if (!el || !hasMoreHistory.value || loadingOlderMessages.value) return
+  const beforeId = historyNextBeforeId.value
+  if (!beforeId) {
+    hasMoreHistory.value = false
+    return
+  }
+  loadingOlderMessages.value = true
+  const prevHeight = el.scrollHeight
+  const prevTop = el.scrollTop
+  try {
+    const page = await aiApi.historyPage({
+      sessionId: sessionId.value,
+      limit: MESSAGE_PAGE_SIZE,
+      beforeId,
+    })
+    if (page.sessionId) sessionId.value = page.sessionId
+    if (page.messages.length > 0) {
+      const older = page.messages.map(historyRowToMessage)
+      const known = new Set(messages.value.map((message) => message.id))
+      messages.value = [...older.filter((message) => !known.has(message.id)), ...messages.value]
+      rebuildDrafts()
+    }
+    hasMoreHistory.value = page.hasMore
+    historyNextBeforeId.value = page.nextBeforeId
+    await nextTick()
+    const current = messageListRef.value
+    if (current) {
+      current.scrollTop = Math.max(0, current.scrollHeight - (prevHeight - prevTop))
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载更早消息失败')
+  } finally {
+    loadingOlderMessages.value = false
+  }
 }
 
-function clearTimers() {
-  if (recordTimer) window.clearInterval(recordTimer)
-  if (transcribeTimer) window.clearTimeout(transcribeTimer)
-  if (playbackTimer) window.clearInterval(playbackTimer)
-  clearCallTimers()
+function handleMessageScroll() {
+  const el = messageListRef.value
+  if (!el || !hasMoreHistory.value || loadingOlderMessages.value) return
+  if (el.scrollTop <= 8) {
+    void loadOlderMessages()
+  }
 }
 
 async function loadHistory() {
   historyLoading.value = true
   try {
-    const rows = await aiApi.history(sessionId.value)
-    if (rows.length > 0) {
-      messages.value = rows.map((row) => ({
-        id: `history-${row.id}`,
-        role: row.role,
-        content: row.content,
-        time: formatHistoryClock(row.createdAt),
-      }))
+    const page = await aiApi.historyPage({ limit: MESSAGE_PAGE_SIZE })
+    if (page.sessionId) sessionId.value = page.sessionId
+    hasMoreHistory.value = page.hasMore
+    historyNextBeforeId.value = page.nextBeforeId
+    if (page.messages.length > 0) {
+      messages.value = page.messages.map(historyRowToMessage)
+      rebuildDrafts()
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '加载历史对话失败')
   } finally {
     historyLoading.value = false
   }
+  await nextTick()
+  await scrollToBottom()
 }
 
-function toChatDraft(draft: BillDraft, id?: string): ChatDraft {
+function historyRowToMessage(row: {
+  id: number
+  role: 'user' | 'assistant'
+  content: string
+  createdAt: string
+  pendingBills?: BillDraft[] | null
+  savedBills?: Bill[] | null
+}): ChatMessage {
+  return {
+    id: `history-${row.id}`,
+    role: row.role,
+    content: row.content,
+    time: formatHistoryClock(row.createdAt),
+    pendingBillsMeta: row.pendingBills ?? [],
+    savedBillsMeta: row.savedBills ?? [],
+  }
+}
+
+function toChatDraft(
+  draft: BillDraft,
+  id?: string,
+  status: ChatDraft['status'] = 'pending',
+): ChatDraft {
   return {
     ...draft,
     id: id ?? uid('draft'),
     amount: Number(draft.amount),
     remark: draft.remark ?? '',
-    status: 'pending',
+    status,
   }
 }
 
-function activePendingDraft(): ChatDraft | null {
-  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
-    const draft = messages.value[index].draft
-    if (draft?.status === 'pending') return draft
+function activePendingDrafts(): ChatDraft[] {
+  const result: ChatDraft[] = []
+  for (const message of messages.value) {
+    for (const draft of message.drafts ?? []) {
+      if (draft.status === 'pending') result.push(draft)
+    }
   }
-  return null
+  return result
 }
 
 function toDraftPayload(draft: ChatDraft): BillDraftInput {
   return {
     categoryId: draft.categoryId,
+    categoryName: draft.categoryName,
     type: draft.type,
     amount: Number(draft.amount),
     billTime: draft.billTime,
     remark: draft.remark,
     source: draft.source,
+  }
+}
+
+function draftMatchesBill(draft: ChatDraft, bill: Bill): boolean {
+  return (
+    draft.categoryId === bill.categoryId &&
+    draft.type === bill.type &&
+    Number(draft.amount) === Number(bill.amount) &&
+    draft.billTime === bill.billTime &&
+    (draft.remark ?? '') === (bill.remark ?? '')
+  )
+}
+
+/**
+ * 从每条助手消息的 savedBillsMeta / pendingBillsMeta 重放草稿卡片状态：
+ * savedBills 将已有待确认草稿标记为已入账，pendingBills 更新/补充待确认草稿。
+ */
+function rebuildDrafts() {
+  const allDrafts: ChatDraft[] = []
+  for (const message of messages.value) {
+    message.drafts = []
+    if (message.role !== 'assistant') continue
+    const saved = message.savedBillsMeta ?? []
+    const pending = message.pendingBillsMeta ?? []
+    if (saved.length === 0 && pending.length === 0) continue
+
+    for (const bill of saved) {
+      let target = allDrafts.find((draft) => draft.status === 'pending' && draftMatchesBill(draft, bill))
+      if (!target) {
+        target = allDrafts.find((draft) => draft.status === 'pending')
+      }
+      if (target) {
+        target.status = 'confirmed'
+        target.categoryId = bill.categoryId
+        target.categoryName = bill.categoryName
+        target.type = bill.type
+        target.amount = Number(bill.amount)
+        target.billTime = bill.billTime
+        target.remark = bill.remark ?? ''
+        target.source = bill.source
+      } else {
+        const confirmed = toChatDraft(
+          {
+            categoryId: bill.categoryId,
+            categoryName: bill.categoryName,
+            type: bill.type,
+            amount: Number(bill.amount),
+            billTime: bill.billTime,
+            remark: bill.remark ?? '',
+            source: bill.source,
+          },
+          uid('draft'),
+          'confirmed',
+        )
+        message.drafts.push(confirmed)
+        allDrafts.push(confirmed)
+      }
+    }
+
+    const active = allDrafts.filter((draft) => draft.status === 'pending')
+    for (let index = 0; index < pending.length; index += 1) {
+      const pendingBill = pending[index]
+      if (active[index]) {
+        Object.assign(active[index], toChatDraft(pendingBill, active[index].id))
+        active[index].status = 'pending'
+      } else {
+        const created = toChatDraft(pendingBill)
+        message.drafts.push(created)
+        allDrafts.push(created)
+      }
+    }
+    for (let index = pending.length; index < active.length; index += 1) {
+      active[index].status = 'cancelled'
+    }
   }
 }
 
@@ -196,12 +293,12 @@ async function requestChat(
     onToken?: (token: string) => void
   } = {},
 ): Promise<AiChatResponse> {
-  const pending = activePendingDraft()
+  const pending = activePendingDrafts()
   const response = await aiApi.chatStream(
     {
       sessionId: sessionId.value,
       message: content,
-      pendingBill: pending ? toDraftPayload(pending) : null,
+      pendingBills: pending.map(toDraftPayload),
     },
     handlers,
   )
@@ -209,42 +306,16 @@ async function requestChat(
   return response
 }
 
-function applyDraftResponse(response: AiChatResponse): ChatDraft | undefined {
-  if (response.savedBill) {
-    const pending = activePendingDraft()
-    if (pending) {
-      pending.status = 'confirmed'
-      pending.categoryId = response.savedBill.categoryId
-      pending.type = response.savedBill.type
-      pending.amount = Number(response.savedBill.amount)
-      pending.billTime = response.savedBill.billTime
-      pending.remark = response.savedBill.remark ?? ''
-      if (response.savedBill.categoryName) pending.categoryName = response.savedBill.categoryName
-    }
-    return undefined
-  }
-
-  if (response.pendingBill) {
-    const pending = activePendingDraft()
-    if (pending) {
-      Object.assign(pending, toChatDraft(response.pendingBill, pending.id))
-      pending.status = 'pending'
-      return undefined
-    }
-    return toChatDraft(response.pendingBill)
-  }
-  return undefined
-}
-
 function appendAssistantMessage(response: AiChatResponse) {
-  const draft = applyDraftResponse(response)
   messages.value.push({
     id: uid('assistant'),
     role: 'assistant',
     content: response.reply,
     time: formatClock(),
-    draft,
+    savedBillsMeta: response.savedBills ?? [],
+    pendingBillsMeta: response.pendingBills ?? [],
   })
+  rebuildDrafts()
 }
 
 async function sendChatTurn(
@@ -283,7 +354,7 @@ async function sendChatTurn(
     })
     appendAssistantMessage(response)
     if (options.confirmExpected) {
-      if (response.savedBill) {
+      if ((response.savedBills ?? []).length > 0) {
         ElMessage.success('已确认，账单成功入账')
       } else {
         ElMessage.warning('助手尚未完成保存，请根据回复确认草稿后重试')
@@ -301,21 +372,65 @@ async function sendChatTurn(
   }
 }
 
-async function sendMessage(textArg?: string, source: 'text' | 'voice' = 'text') {
+async function sendMessage(textArg?: string) {
   const content = (textArg ?? input.value).trim()
-  if (!content || sending.value || recording.value || transcribing.value) return
+  if (!content || sending.value || dictating.value) return
   input.value = ''
-  await sendChatTurn(content, source, { restoreInput: source === 'text' })
+  await sendChatTurn(content, 'text', { restoreInput: true })
 }
 
 async function confirmDraft(draft: ChatDraft) {
-  if (draft.status !== 'pending' || sending.value || recording.value || transcribing.value) return
-  await sendChatTurn('确认记账', 'text', { confirmExpected: true })
+  if (draft.status !== 'pending' || sending.value || dictating.value) return
+  const target =
+    activePendingDrafts().length > 1
+      ? `确认记账：${draftCategoryName(draft)} ${Number(draft.amount).toFixed(2)} 元`
+      : '确认记账'
+  await sendChatTurn(target, 'text', { confirmExpected: true })
 }
 
 function cancelDraft(draft: ChatDraft) {
   if (draft.status !== 'pending') return
   draft.status = 'cancelled'
+  ElMessage.info('已取消待确认草稿')
+}
+
+function confirmVoiceDraft(draft: ChatDraft) {
+  if (draft.status !== 'pending' || callPhase.value !== 'listening' || !voiceClient) return
+  const target =
+    activePendingDrafts().length > 1
+      ? `确认记账：${draftCategoryName(draft)} ${Number(draft.amount).toFixed(2)} 元`
+      : '确认记账'
+  messages.value.push({
+    id: uid('user'),
+    role: 'user',
+    content: target,
+    time: formatClock(),
+    source: 'voice',
+  })
+  callPhase.value = 'thinking'
+  callThinkingStage.value = 'analyzing'
+  callThinkingText.value = '正在确认并保存账单…'
+  callAssistantText.value = ''
+  callDrafts.value = []
+  callDraftSavedBills = []
+  callDraftPendingBills = []
+  voiceClient.sendControl({ type: 'text_turn', text: target })
+  scrollToBottom()
+  scrollCallTranscript()
+}
+
+function cancelVoiceDraft(draft: ChatDraft) {
+  if (draft.status !== 'pending') return
+  draft.status = 'cancelled'
+  callDrafts.value = callDrafts.value.map((item) => (item.id === draft.id ? draft : item))
+  const remaining: BillDraftInput[] = []
+  for (const item of activePendingDrafts()) remaining.push(toDraftPayload(item))
+  for (const item of callDrafts.value) {
+    if (item.status === 'pending' && !remaining.some((p) => p.billTime === item.billTime && p.amount === item.amount && p.categoryId === item.categoryId)) {
+      remaining.push(toDraftPayload(item))
+    }
+  }
+  voiceClient?.sendControl({ type: 'set_pending_bills', pendingBills: remaining })
   ElMessage.info('已取消待确认草稿')
 }
 
@@ -343,154 +458,55 @@ function draftTagType(status: ChatDraft['status']): 'success' | 'info' | 'warnin
   return 'warning'
 }
 
-// ---------- 语音输入（原型模拟） ----------
-function formatDuration(seconds: number): string {
-  const m = String(Math.floor(seconds / 60)).padStart(2, '0')
-  const s = String(seconds % 60).padStart(2, '0')
-  return `${m}:${s}`
-}
-
-function toggleRecord() {
-  if (recording.value) {
-    finishRecording()
-    return
-  }
-  if (transcribing.value || sending.value) return
-
-  stopPlayback()
-  recording.value = true
-  recordingSeconds.value = 0
-  recordTimer = window.setInterval(() => {
-    recordingSeconds.value += 1
-    if (recordingSeconds.value >= 60) finishRecording()
-  }, 1000)
-}
-
-function finishRecording() {
-  if (!recording.value) return
-  if (recordTimer) {
-    window.clearInterval(recordTimer)
-    recordTimer = undefined
-  }
-  recording.value = false
-  transcribing.value = true
-
-  transcribeTimer = window.setTimeout(() => {
-    transcribing.value = false
-    input.value = '昨天午饭花了 28 元'
-    ElMessage.info('已填入模拟语音转写文本（语音识别暂未接入）')
-  }, 900)
-}
-
-// ---------- TTS 播报（原型模拟） ----------
-function stopPlayback() {
-  if (playbackTimer) {
-    window.clearInterval(playbackTimer)
-    playbackTimer = undefined
-  }
-  playingId.value = null
-  playbackProgress.value = 0
-}
-
-function togglePlay(message: ChatMessage) {
-  if (message.role !== 'assistant') return
-  if (playingId.value === message.id) {
-    stopPlayback()
-    return
-  }
-
-  stopPlayback()
-  playingId.value = message.id
-  const startedAt = Date.now()
-  const duration = 2600
-  playbackTimer = window.setInterval(() => {
-    const progress = Math.min(100, ((Date.now() - startedAt) / duration) * 100)
-    playbackProgress.value = progress
-    if (progress >= 100) stopPlayback()
-  }, 80)
-}
-
-// ---------- 仿实时语音对话（原型模拟） ----------
+// ---------- 实时语音对话（本地 ASR + 流式 LLM + 流式 TTS） ----------
 type CallPhase = 'listening' | 'thinking' | 'speaking'
 type CallThinkingStage = 'analyzing' | 'tool'
 
-// 每次追加的语音识别增量片段，拼接后形成完整句子
-// 开始后会自动承接后续轮次：记账 → 语音确认 → 查询统计
-const callScripts = [
-  { label: '记账示例', chunks: ['昨天', '午饭', '花了', ' 28 元'] },
-  { label: '语音确认', chunks: ['确认', '记账'] },
-  { label: '统计示例', chunks: ['这个月', '我', '花了多少？'] },
-]
+const dictating = ref(false)
+const dictationReady = ref(false)
+const dictationMicOn = ref(false)
+const dictationStopping = ref(false)
+const dictationPartial = ref('')
+let dictationClient: VoiceClient | null = null
 
 const callActive = ref(false)
+const callReady = ref(false)
+const callMicOn = ref(false)
+const callMicStarting = ref(false)
+const pttHolding = ref(false)
 const callPhase = ref<CallPhase>('listening')
 const callThinkingStage = ref<CallThinkingStage>('analyzing')
 const callThinkingText = ref('正在分析你的问题…')
-const callTurnIndex = ref(0)
 const callPartialText = ref('')
 const callAssistantText = ref('')
-const callDraft = ref<ChatDraft | null>(null)
-const callStreamProgress = ref(0)
-const callPaused = ref(false)
-const callEngaged = ref(false)
-const callAutoPending = ref(false)
+const callDrafts = ref<ChatDraft[]>([])
 const callHistoryStart = ref(0)
 const callTranscriptRef = ref<HTMLElement | null>(null)
-const devPanelOpen = ref(false)
-const devSelectedScript = ref(0)
+let callDraftSavedBills: Bill[] = []
+let callDraftPendingBills: BillDraft[] = []
+let voiceClient: VoiceClient | null = null
+let lastVoiceErrorAt = 0
 
 const callHistory = computed(() => messages.value.slice(callHistoryStart.value))
 
-const canTriggerCall = computed(
-  () => !callActive.value || (!callEngaged.value && callPhase.value === 'listening'),
-)
-
-const callSessionRunning = computed(() => callActive.value && callEngaged.value)
-
-const callControlLabel = computed(() => {
-  if (callPaused.value) return '继续对话'
-  if (callSessionRunning.value) return '暂停'
-  return '开始讲话'
-})
-
-const callControlType = computed<'primary' | 'warning'>(() =>
-  callSessionRunning.value && !callPaused.value ? 'warning' : 'primary',
-)
-
-const callControlIcon = computed(() => {
-  if (callPaused.value) return VideoPlay
-  if (callSessionRunning.value) return VideoPause
-  return Microphone
-})
-
-const devStatusText = computed(() => {
-  if (!callActive.value) return '未进入语音对话'
-  const phaseText: Record<CallPhase, string> = {
-    listening: callAutoPending.value ? '正在聆听（即将继续下一句）' : '正在聆听',
-    thinking: callThinkingStage.value === 'analyzing' ? '正在分析' : '正在记录',
-    speaking: '正在播报',
-  }
-  return `${callPaused.value ? '已暂停 · ' : ''}${phaseText[callPhase.value]}`
-})
-
 const callTitle = computed(() => {
-  if (callPhase.value === 'listening') return '正在聆听'
-  if (callPhase.value === 'thinking') return callThinkingStage.value === 'analyzing' ? '正在分析' : '正在记录'
-  return '正在播报'
+  if (callPhase.value === 'thinking') {
+    return callThinkingStage.value === 'analyzing' ? '正在分析' : '正在处理'
+  }
+  if (callPhase.value === 'speaking') return '正在播报'
+  if (callMicStarting.value) return '正在准备麦克风'
+  return pttHolding.value ? '正在聆听' : '按住说话'
 })
 
 const callHint = computed(() => {
-  if (callPaused.value) return '已暂停，可查看上方对话内容；点击「继续对话」后恢复'
-  if (callPhase.value === 'listening') {
-    if (callPartialText.value) return '实时转写中 · 停顿约 1 秒后自动发送给助手'
-    if (callAutoPending.value) return '正在继续对话，准备接收你的下一句话…'
-    if (callHistory.value.length > 0) return '正在聆听，等待你的下一句话…'
-    return '等待开始讲话，点击下方「开始讲话」开始语音对话…'
-  }
-  if (callPhase.value === 'thinking') {
-    return callThinkingStage.value === 'analyzing' ? '模型正在分析你的问题…' : '正在调用工具记录并处理…'
-  }
-  return '大模型已返回，正在流式合成语音回复…'
+  if (!callReady.value) return '正在连接实时语音服务…'
+  if (callMicStarting.value) return '正在开启麦克风，请稍候…'
+  if (callPhase.value === 'thinking') return callThinkingText.value
+  if (callPhase.value === 'speaking') return '正在播报；按住下方麦克风可立即打断并说话'
+  if (callPartialText.value) return '正在实时识别你的语音，松开按钮结束…'
+  if (pttHolding.value) return '正在聆听，松开按钮结束并发送…'
+  if (callHistory.value.length) return '按住下方麦克风继续说话，松开自动发送'
+  return '按住下方麦克风说话，松开自动发送'
 })
 
 function scrollCallTranscript() {
@@ -506,254 +522,397 @@ function callDraftStatusLabel(status: ChatDraft['status']): string {
   return '待确认草稿'
 }
 
-function armCallTimer(entry: CallTimerEntry, delay: number) {
-  entry.remaining = delay
-  entry.runAt = Date.now() + delay
-  entry.id = window.setTimeout(() => {
-    callTimers = callTimers.filter((item) => item !== entry)
-    entry.id = 0
-    if (callActive.value && !callPaused.value) entry.fn()
-  }, delay)
+function eventPendingBills(event: VoiceServerEvent): BillDraft[] {
+  if (Array.isArray(event.pendingBills)) return event.pendingBills as BillDraft[]
+  const legacy = event.pendingBill as BillDraft | null | undefined
+  return legacy ? [legacy] : []
 }
 
-function later(fn: () => void, delay: number) {
-  const entry: CallTimerEntry = { fn, remaining: delay, runAt: 0, id: 0 }
-  callTimers.push(entry)
-  if (!callPaused.value) armCallTimer(entry, delay)
+function eventSavedBills(event: VoiceServerEvent): Bill[] {
+  if (Array.isArray(event.savedBills)) return event.savedBills as Bill[]
+  const legacy = event.savedBill as Bill | null | undefined
+  return legacy ? [legacy] : []
 }
 
-function runCallTurn() {
-  clearCallTimers()
-  callPaused.value = false
-  callPausedAt = null
-  callAutoPending.value = false
-  if (!callActive.value) return
-
-  const script = callScripts[callTurnIndex.value]
-  if (!script) {
-    callEngaged.value = false
-    callPhase.value = 'listening'
-    callPartialText.value = ''
-    return
-  }
-
-  callEngaged.value = true
-  callPhase.value = 'listening'
-  callPartialText.value = ''
-  callAssistantText.value = ''
-  callDraft.value = null
-  callStreamProgress.value = 0
-  scrollCallTranscript()
-
-  let index = 0
-  const emitNextChunk = () => {
-    callPartialText.value = script.chunks.slice(0, index + 1).join('')
-    index += 1
-    scrollCallTranscript()
-
-    if (index < script.chunks.length) {
-      later(emitNextChunk, 420)
-    } else {
-      // 简单停顿检测（VAD 模拟）：约 1.1 秒无新增语音即判定说话结束
-      later(() => {
-        callPartialText.value = script.chunks.join('')
-        handleCallUtterance(script.chunks.join(''))
-      }, 1100)
+function applyLiveVoiceDraftUpdate(savedBills: Bill[], pendingBills: BillDraft[]) {
+  for (const bill of savedBills) {
+    const pendingDrafts = activePendingDrafts()
+    const target = pendingDrafts.find((draft) => draftMatchesBill(draft, bill)) ?? pendingDrafts[0]
+    if (target) {
+      target.status = 'confirmed'
+      target.categoryId = bill.categoryId
+      target.categoryName = bill.categoryName
+      target.type = bill.type
+      target.amount = Number(bill.amount)
+      target.billTime = bill.billTime
+      target.remark = bill.remark ?? ''
+      target.source = bill.source
     }
   }
-
-  later(emitNextChunk, 350)
-}
-
-async function requestCallTurn(text: string) {
-  try {
-    const response = await requestChat(text, {
-      onStatus: (event) => {
-        if (!callActive.value) return
-        callThinkingStage.value = event.stage === 'tool' ? 'tool' : 'analyzing'
-        callThinkingText.value = event.message
-        scrollCallTranscript()
-      },
-    })
-    if (!callActive.value) {
-      appendAssistantMessage(response)
-      scrollToBottom()
-      return
+  const active = activePendingDrafts()
+  for (let index = 0; index < pendingBills.length; index += 1) {
+    if (active[index]) {
+      Object.assign(active[index], toChatDraft(pendingBills[index], active[index].id))
+      active[index].status = 'pending'
     }
-    const newDraft = applyDraftResponse(response)
-    callDraft.value = response.savedBill ? null : newDraft ?? activePendingDraft()
-    const full = response.reply
-    callAssistantText.value = ''
-    callPhase.value = 'speaking'
-
-    const duration = Math.max(2400, Math.min(5600, full.length * 45))
-    callTtsStartedAt = Date.now()
-
-    const tick = () => {
-      const ratio = Math.min(1, (Date.now() - callTtsStartedAt) / duration)
-      callStreamProgress.value = ratio * 100
-      callAssistantText.value = full.slice(0, Math.max(1, Math.ceil(full.length * ratio)))
-      scrollCallTranscript()
-
-      if (ratio < 1) {
-        later(tick, 60)
-        return
-      }
-
-      callStreamProgress.value = 100
-      callAssistantText.value = full
-      messages.value.push({
-        id: uid('assistant'),
-        role: 'assistant',
-        content: full,
-        time: formatClock(),
-        draft: newDraft,
-      })
-      scrollToBottom()
-      callAssistantText.value = ''
-      callDraft.value = null
-      callStreamProgress.value = 0
-
-      // 自动承接下一轮对话（继续聆听下一句）；最后一句后停留在聆听状态
-      callTurnIndex.value += 1
-      callPhase.value = 'listening'
-      callPartialText.value = ''
-      if (callTurnIndex.value < callScripts.length) {
-        callAutoPending.value = true
-        scrollCallTranscript()
-        later(() => {
-          runCallTurn()
-        }, 1000)
-      } else {
-        callTurnIndex.value = 0
-        callAutoPending.value = false
-        callEngaged.value = false
-        scrollCallTranscript()
-      }
-    }
-
-    tick()
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : 'AI 服务暂时不可用，请稍后重试')
-    if (!callActive.value) return
-    callPhase.value = 'speaking'
-    callAssistantText.value = '抱歉，AI 服务暂时不可用，请稍后重试。'
-    callDraft.value = null
-    later(() => {
-      callAssistantText.value = ''
-      callPhase.value = 'listening'
-      callEngaged.value = false
-      callAutoPending.value = false
-    }, 1800)
   }
-}
-
-function handleCallUtterance(text: string) {
-  callPartialText.value = ''
-  callPhase.value = 'thinking'
-  callThinkingStage.value = 'analyzing'
-  callThinkingText.value = '正在分析你的问题…'
-  messages.value.push({
-    id: uid('user'),
-    role: 'user',
-    content: text,
-    time: formatClock(),
-    source: 'voice',
-  })
-  scrollToBottom()
-  scrollCallTranscript()
-
-  // 第一阶段：模型分析意图
-  later(() => {
-    // 第二阶段：调用工具处理（记账/查询）
-    callThinkingStage.value = 'tool'
-    scrollCallTranscript()
-
-    later(() => {
-      void requestCallTurn(text)
-    }, 800)
-  }, 800)
+  for (let index = pendingBills.length; index < active.length; index += 1) {
+    active[index].status = 'cancelled'
+  }
+  callDrafts.value = pendingBills.slice(active.length).map((draft) => toChatDraft(draft))
 }
 
 function resetCallDisplay() {
   callPartialText.value = ''
   callAssistantText.value = ''
-  callDraft.value = null
-  callStreamProgress.value = 0
+  callDrafts.value = []
+  callDraftSavedBills = []
+  callDraftPendingBills = []
   callThinkingStage.value = 'analyzing'
-  callEngaged.value = false
-  callAutoPending.value = false
+  callThinkingText.value = '正在分析你的问题…'
 }
 
-function startCall() {
-  if (sending.value || recording.value || transcribing.value) return
-  stopPlayback()
-  clearCallTimers()
+function handleVoiceEvent(event: VoiceServerEvent) {
+  const text = typeof event.text === 'string' ? event.text : ''
+  const message = typeof event.message === 'string' ? event.message : ''
+
+  switch (event.type) {
+    case 'ready':
+      callReady.value = true
+      callPhase.value = 'listening'
+      scrollCallTranscript()
+      break
+    case 'user_start':
+      callPartialText.value = ''
+      callPhase.value = 'listening'
+      callAssistantText.value = ''
+      callDrafts.value = []
+      scrollCallTranscript()
+      break
+    case 'barge_in':
+      callPhase.value = 'listening'
+      callAssistantText.value = ''
+      callDrafts.value = []
+      scrollCallTranscript()
+      break
+    case 'asr_partial':
+      callPartialText.value = text
+      callPhase.value = 'listening'
+      callAssistantText.value = ''
+      callDrafts.value = []
+      scrollCallTranscript()
+      break
+    case 'asr_final': {
+      callPartialText.value = ''
+      const finalText = text.trim()
+      if (!finalText) {
+        callPhase.value = 'listening'
+        return
+      }
+      messages.value.push({
+        id: uid('user'),
+        role: 'user',
+        content: finalText,
+        time: formatClock(),
+        source: 'voice',
+      })
+      callPhase.value = 'thinking'
+      callThinkingStage.value = 'analyzing'
+      callThinkingText.value = '正在分析你的问题…'
+      callAssistantText.value = ''
+      callDrafts.value = []
+      scrollToBottom()
+      scrollCallTranscript()
+      break
+    }
+    case 'assistant_start':
+      callPhase.value = 'thinking'
+      callThinkingStage.value = 'analyzing'
+      callThinkingText.value = '正在分析你的问题…'
+      callAssistantText.value = ''
+      callDrafts.value = []
+      scrollCallTranscript()
+      break
+    case 'assistant_status': {
+      const stage = typeof event.stage === 'string' ? event.stage : 'analyzing'
+      callThinkingStage.value = stage === 'tool' ? 'tool' : 'analyzing'
+      callThinkingText.value = message || (stage === 'tool' ? '正在调用工具处理…' : '正在分析你的问题…')
+      scrollCallTranscript()
+      break
+    }
+    case 'assistant_delta': {
+      const delta = typeof event.delta === 'string' ? event.delta : ''
+      callPhase.value = 'speaking'
+      callAssistantText.value += delta
+      scrollCallTranscript()
+      break
+    }
+    case 'draft_update': {
+      const savedBills = eventSavedBills(event)
+      const pendingBills = eventPendingBills(event)
+      callDraftSavedBills = savedBills
+      callDraftPendingBills = pendingBills
+      applyLiveVoiceDraftUpdate(savedBills, pendingBills)
+      scrollCallTranscript()
+      break
+    }
+    case 'assistant_audio_start':
+      callPhase.value = 'speaking'
+      scrollCallTranscript()
+      break
+    case 'assistant_done': {
+      const savedBills = event.savedBills !== undefined || event.savedBill !== undefined
+        ? eventSavedBills(event)
+        : callDraftSavedBills
+      const pendingBills = event.pendingBills !== undefined || event.pendingBill !== undefined
+        ? eventPendingBills(event)
+        : callDraftPendingBills
+      const reply = typeof event.reply === 'string' ? event.reply : ''
+      if (reply) {
+        messages.value.push({
+          id: uid('assistant'),
+          role: 'assistant',
+          content: reply,
+          time: formatClock(),
+          source: 'voice',
+          savedBillsMeta: savedBills,
+          pendingBillsMeta: pendingBills,
+        })
+        rebuildDrafts()
+      }
+      callAssistantText.value = ''
+      callPartialText.value = ''
+      callDrafts.value = []
+      callDraftSavedBills = []
+      callDraftPendingBills = []
+      callPhase.value = 'listening'
+      callThinkingStage.value = 'analyzing'
+      scrollToBottom()
+      scrollCallTranscript()
+      break
+    }
+    case 'error': {
+      const now = Date.now()
+      if (now - lastVoiceErrorAt > 2000) {
+        lastVoiceErrorAt = now
+        ElMessage.error(message || '语音服务异常')
+      }
+      break
+    }
+    case 'connection_error': {
+      if (!callActive.value) return
+      ElMessage.error(message || '语音服务连接失败，请检查网关 WebSocket 转发')
+      endCall()
+      break
+    }
+    case 'connection_closed':
+      if (!callActive.value) return
+      ElMessage.error('语音服务连接已断开')
+      endCall()
+      break
+    default:
+      break
+  }
+}
+
+function closeDictation() {
+  if (dictationClient) {
+    dictationClient.close()
+    dictationClient = null
+  }
+  dictating.value = false
+  dictationReady.value = false
+  dictationMicOn.value = false
+  dictationStopping.value = false
+  dictationPartial.value = ''
+}
+
+function handleDictationEvent(event: VoiceServerEvent) {
+  if (!dictating.value) return
+  const text = typeof event.text === 'string' ? event.text : ''
+  const message = typeof event.message === 'string' ? event.message : ''
+  switch (event.type) {
+    case 'ready':
+      dictationReady.value = true
+      break
+    case 'asr_partial':
+      dictationPartial.value = text
+      break
+    case 'asr_final': {
+      const finalText = text.trim()
+      if (finalText) {
+        input.value = finalText
+      } else if (!dictationStopping.value) {
+        ElMessage.info('未识别到有效语音')
+      }
+      closeDictation()
+      break
+    }
+    case 'error':
+      if (message) ElMessage.error(message)
+      closeDictation()
+      break
+    case 'connection_error':
+      if (message) ElMessage.error(message)
+      closeDictation()
+      break
+    case 'connection_closed':
+      ElMessage.error('语音输入服务已断开')
+      closeDictation()
+      break
+    default:
+      break
+  }
+}
+
+async function startDictation() {
+  if (dictating.value || sending.value || callActive.value) return
+  dictating.value = true
+  dictationReady.value = false
+  dictationMicOn.value = false
+  dictationStopping.value = false
+  dictationPartial.value = ''
+  const client = new VoiceClient({ onEvent: handleDictationEvent })
+  dictationClient = client
+  try {
+    await client.prepareAudio(false)
+    const token = tokenStorage.get()
+    if (!token) {
+      ElMessage.error('登录已过期，请重新登录')
+      closeDictation()
+      return
+    }
+    client.connect(token, {
+      sessionId: sessionId.value,
+      pendingBills: [],
+      dictation: true,
+    })
+    // 立即开启麦克风并缓冲音频帧，WebSocket ready 后自动补发，避免句首语音丢失。
+    await client.startMic()
+    if (dictationClient !== client) return
+    dictationMicOn.value = true
+  } catch (error) {
+    if (dictationClient === client) {
+      ElMessage.error(error instanceof Error ? error.message : '初始化语音输入失败')
+      closeDictation()
+    }
+  }
+}
+
+function stopDictation() {
+  if (!dictating.value) return
+  const client = dictationClient
+  if (!client || !dictationReady.value || !dictationMicOn.value) {
+    closeDictation()
+    return
+  }
+  dictationStopping.value = true
+  client.stopMic(true)
+}
+
+function toggleDictation() {
+  if (dictating.value) {
+    stopDictation()
+  } else {
+    void startDictation()
+  }
+}
+
+async function startCall() {
+  if (sending.value || callActive.value || dictating.value) return
   callActive.value = true
-  callPaused.value = false
-  callPausedAt = null
+  callReady.value = false
+  callMicOn.value = false
   callPhase.value = 'listening'
-  callTurnIndex.value = 0
   callHistoryStart.value = messages.value.length
   resetCallDisplay()
-  // 进入语音对话后不自动开始，等待用户点击「开始讲话」
-}
-
-function handleCallControl() {
-  if (callPaused.value || callSessionRunning.value) {
-    toggleCallPause()
-    return
+  const pending = activePendingDrafts()
+  const client = new VoiceClient({ onEvent: handleVoiceEvent })
+  voiceClient = client
+  try {
+    await client.prepareAudio()
+    const token = tokenStorage.get()
+    if (!token) {
+      ElMessage.error('登录已过期，请重新登录')
+      endCall()
+      return
+    }
+    client.connect(token, {
+      sessionId: sessionId.value,
+      pendingBills: pending.map(toDraftPayload),
+      pushToTalk: true,
+    })
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '初始化语音服务失败')
+    endCall()
   }
-  runCallTurn()
 }
 
-function triggerDevDemo() {
-  if (callPaused.value || !canTriggerCall.value) return
-  if (!callActive.value) {
-    stopPlayback()
-    clearCallTimers()
-    callActive.value = true
-    callPaused.value = false
-    callPausedAt = null
+function onPttDown(event: PointerEvent) {
+  if (!callActive.value || !voiceClient || !callReady.value) return
+  if (pttHolding.value || callMicStarting.value) return
+  event.preventDefault()
+  try {
+    ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+  } catch {
+    // ignore
+  }
+  pttHolding.value = true
+  const client = voiceClient
+  if (callPhase.value === 'thinking' || callPhase.value === 'speaking') {
+    client.sendControl({ type: 'interrupt' })
+    client.flushPlayback()
     callPhase.value = 'listening'
-    callHistoryStart.value = messages.value.length
-    resetCallDisplay()
+    callAssistantText.value = ''
+    callDrafts.value = []
   }
-  callTurnIndex.value = devSelectedScript.value
-  runCallTurn()
+  callMicStarting.value = true
+  void client
+    .startMic()
+    .then(() => {
+      if (voiceClient !== client) return
+      if (!pttHolding.value) {
+        client.stopMic(true)
+        callMicOn.value = false
+        return
+      }
+      callMicOn.value = true
+      callPhase.value = 'listening'
+    })
+    .catch((error) => {
+      if (voiceClient === client) {
+        ElMessage.error(error instanceof Error ? error.message : '无法开启麦克风')
+      }
+      pttHolding.value = false
+      callMicOn.value = false
+    })
+    .finally(() => {
+      if (voiceClient === client) {
+        callMicStarting.value = false
+      }
+    })
 }
 
-function toggleCallPause() {
-  if (!callActive.value) return
-  if (callPaused.value) {
-    const now = Date.now()
-    if (callPausedAt !== null && callPhase.value === 'speaking') {
-      callTtsStartedAt += now - callPausedAt
-    }
-    callPausedAt = null
-    callPaused.value = false
-    for (const entry of callTimers) {
-      if (!entry.id) armCallTimer(entry, entry.remaining)
-    }
-    return
-  }
-
-  callPaused.value = true
-  callPausedAt = Date.now()
-  for (const entry of callTimers) {
-    if (!entry.id) continue
-    entry.remaining = Math.max(0, entry.runAt - Date.now())
-    window.clearTimeout(entry.id)
-    entry.id = 0
-  }
+function releasePtt() {
+  if (!pttHolding.value && !callMicOn.value) return
+  pttHolding.value = false
+  if (!callMicOn.value) return
+  voiceClient?.stopMic(true)
+  callMicOn.value = false
 }
 
 function endCall() {
-  clearCallTimers()
+  if (voiceClient) {
+    voiceClient.close()
+    voiceClient = null
+  }
   callActive.value = false
-  callPaused.value = false
-  callPausedAt = null
+  callReady.value = false
+  callMicOn.value = false
+  callMicStarting.value = false
+  pttHolding.value = false
   callPhase.value = 'listening'
+  callHistoryStart.value = messages.value.length
   resetCallDisplay()
   scrollToBottom()
 }
@@ -768,12 +927,14 @@ onMounted(async () => {
   const q = route.query.q
   if (typeof q === 'string' && q.trim()) {
     await router.replace({ path: '/assistant' })
-    void sendMessage(q, 'text')
+    void sendMessage(q)
   }
 })
 
 onBeforeUnmount(() => {
-  clearTimers()
+  closeDictation()
+  voiceClient?.close()
+  voiceClient = null
 })
 </script>
 
@@ -795,15 +956,34 @@ onBeforeUnmount(() => {
           class="voice-call-entry"
           round
           :icon="Headset"
-          :disabled="sending || recording || transcribing"
+          :disabled="sending || dictating"
           @click="startCall"
         >
-          语音对话
+          实时语音
         </el-button>
+        <el-button
+          v-else
+          class="voice-call-exit"
+          circle
+          aria-label="结束对话"
+          title="结束对话"
+          :icon="Close"
+          @click="endCall"
+        />
       </header>
 
       <template v-if="!callActive">
-      <div ref="messageListRef" v-loading="historyLoading" class="message-list">
+      <div
+        ref="messageListRef"
+        v-loading="historyLoading"
+        class="message-list"
+        @scroll.passive="handleMessageScroll"
+      >
+        <div v-if="hasMoreHistory" class="history-more">
+          <button type="button" :disabled="loadingOlderMessages" @click="loadOlderMessages">
+            {{ loadingOlderMessages ? '正在加载更早消息…' : '上拉或点击加载更早消息' }}
+          </button>
+        </div>
         <div class="day-divider"><span>今天</span></div>
 
         <div v-for="msg in messages" :key="msg.id" class="message-row" :class="msg.role">
@@ -816,71 +996,58 @@ onBeforeUnmount(() => {
             <div class="msg-bubble">
               <p class="msg-text">{{ msg.content }}</p>
               <div v-if="msg.role === 'assistant'" class="msg-tools">
-                <button
-                  type="button"
-                  class="tts-btn"
-                  :class="{ active: playingId === msg.id }"
-                  @click="togglePlay(msg)"
-                >
-                  <el-icon>
-                    <VideoPause v-if="playingId === msg.id" />
-                    <VideoPlay v-else />
-                  </el-icon>
-                  {{ playingId === msg.id ? '停止播报' : '语音播报' }}
-                </button>
                 <span class="msg-time">{{ msg.time }}</span>
               </div>
-              <div v-if="playingId === msg.id" class="playback-bar">
-                <span :style="{ width: `${playbackProgress}%` }"></span>
-              </div>
             </div>
 
-            <div v-if="msg.draft" class="draft-card" :class="msg.draft.status">
-              <div class="draft-head">
-                <div class="draft-title">
-                  <el-icon><MagicStick /></el-icon>
-                  <strong>待确认账单</strong>
-                </div>
-                <el-tag :type="draftTagType(msg.draft.status)" effect="light" round size="small">
-                  {{ draftStatusLabel(msg.draft.status) }}
-                </el-tag>
-              </div>
-
-              <div class="draft-body">
-                <div class="draft-category">
-                  <span
-                    class="draft-icon"
-                    :style="{ background: `${draftCategoryColor(msg.draft)}1f` }"
-                  >
-                    {{ draftCategoryIcon(msg.draft) }}
-                  </span>
-                  <div>
-                    <strong>{{ draftCategoryName(msg.draft) }}</strong>
-                    <small>{{ msg.draft.type === 1 ? '支出' : '收入' }} · {{ SOURCE_LABEL[msg.draft.source] }}</small>
+            <template v-for="draft in msg.drafts" :key="draft.id">
+              <div class="draft-card" :class="draft.status">
+                <div class="draft-head">
+                  <div class="draft-title">
+                    <el-icon><MagicStick /></el-icon>
+                    <strong>{{ draft.status === 'confirmed' ? '已入账账单' : '待确认账单' }}</strong>
                   </div>
+                  <el-tag :type="draftTagType(draft.status)" effect="light" round size="small">
+                    {{ draftStatusLabel(draft.status) }}
+                  </el-tag>
                 </div>
-                <strong class="draft-amount" :class="msg.draft.type === 2 ? 'money-income' : 'money-expense'">
-                  {{ msg.draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(msg.draft.amount) }}
-                </strong>
-              </div>
 
-              <div class="draft-meta">
-                <span>{{ msg.draft.billTime }}</span>
-                <span class="draft-remark">{{ msg.draft.remark }}</span>
-              </div>
+                <div class="draft-body">
+                  <div class="draft-category">
+                    <span
+                      class="draft-icon"
+                      :style="{ background: `${draftCategoryColor(draft)}1f` }"
+                    >
+                      {{ draftCategoryIcon(draft) }}
+                    </span>
+                    <div>
+                      <strong>{{ draftCategoryName(draft) }}</strong>
+                      <small>{{ draft.type === 1 ? '支出' : '收入' }} · {{ SOURCE_LABEL[draft.source] }}</small>
+                    </div>
+                  </div>
+                  <strong class="draft-amount" :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                    {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
+                  </strong>
+                </div>
 
-              <div v-if="msg.draft.status === 'pending'" class="draft-actions">
-                <el-button
-                  type="primary"
-                  :icon="CircleCheck"
-                  :disabled="sending"
-                  @click="confirmDraft(msg.draft)"
-                >
-                  确认记账
-                </el-button>
-                <el-button :icon="Close" @click="cancelDraft(msg.draft)">取消</el-button>
+                <div class="draft-meta">
+                  <span>{{ draft.billTime }}</span>
+                  <span class="draft-remark">{{ draft.remark }}</span>
+                </div>
+
+                <div v-if="draft.status === 'pending'" class="draft-actions">
+                  <el-button
+                    type="primary"
+                    :icon="CircleCheck"
+                    :disabled="sending"
+                    @click="confirmDraft(draft)"
+                  >
+                    确认记账
+                  </el-button>
+                  <el-button :icon="Close" @click="cancelDraft(draft)">取消</el-button>
+                </div>
               </div>
-            </div>
+            </template>
           </div>
         </div>
 
@@ -920,30 +1087,29 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="composer">
-        <div v-if="recording || transcribing" class="record-status">
-          <template v-if="recording">
-            <span class="record-dot active"></span>
-            <span>正在录音 {{ formatDuration(recordingSeconds) }}</span>
-            <span class="record-wave">
-              <i v-for="n in 14" :key="n" :style="{ animationDelay: `${n * 0.07}s` }"></i>
-            </span>
-            <small>再次点击麦克风结束</small>
-          </template>
-          <template v-else>
-            <span class="record-dot processing"></span>
-            <span>正在转写语音，请稍候…</span>
-          </template>
+        <div v-if="dictating" class="record-status">
+          <span
+            class="record-dot"
+            :class="{ active: dictationMicOn && !dictationStopping, processing: !dictationMicOn || dictationStopping }"
+          ></span>
+          <span v-if="!dictationReady && dictationMicOn">正在连接语音输入服务并缓冲语音…</span>
+          <span v-else-if="!dictationReady">正在连接语音输入服务…</span>
+          <span v-else-if="!dictationMicOn">正在开启麦克风，请稍候再说话…</span>
+          <span v-else-if="dictationStopping">正在完成语音识别…</span>
+          <span v-else-if="dictationPartial">正在识别：{{ dictationPartial }}</span>
+          <span v-else>正在聆听语音输入…</span>
+          <small v-if="dictationMicOn && !dictationStopping">再次点击麦克风结束</small>
         </div>
 
         <div class="composer-row">
-          <el-tooltip :content="recording ? '点击结束录音' : '语音输入（原型模拟）'" placement="top">
+          <el-tooltip :content="dictating ? '点击结束语音输入' : '语音输入'" placement="top">
             <el-button
               circle
               class="mic-btn"
-              :class="{ recording }"
+              :class="{ recording: dictating }"
               :icon="Microphone"
-              :disabled="transcribing || sending"
-              @click="toggleRecord"
+              :disabled="sending"
+              @click="toggleDictation"
             />
           </el-tooltip>
 
@@ -954,7 +1120,7 @@ onBeforeUnmount(() => {
             :autosize="{ minRows: 1, maxRows: 4 }"
             resize="none"
             placeholder="描述一笔收支，或向助手提问…"
-            :disabled="recording || transcribing"
+            :disabled="dictating"
             @keydown.enter.exact.prevent="sendMessage()"
           />
 
@@ -963,7 +1129,7 @@ onBeforeUnmount(() => {
             class="send-btn"
             :icon="Promotion"
             :loading="sending"
-            :disabled="!input.trim() || recording || transcribing"
+            :disabled="!input.trim() || dictating"
             @click="sendMessage()"
           >
             发送
@@ -972,12 +1138,12 @@ onBeforeUnmount(() => {
 
         <div class="composer-hint">
           <span>Enter 发送 · Shift + Enter 换行</span>
-          <span>阶段进度与回复 token 实时更新 · 语音与播报暂为模拟</span>
+          <span>左下角麦克风为语音输入，右上角「实时语音」进入连续对话</span>
         </div>
       </div>
       </template>
 
-      <div v-else class="voice-call" :class="[`phase-${callPhase}`, { paused: callPaused }]">
+      <div v-else class="voice-call" :class="`phase-${callPhase}`">
         <div class="call-stage">
           <div class="call-orb">
             <span class="orb-ring"></span>
@@ -994,15 +1160,26 @@ onBeforeUnmount(() => {
               <span class="call-role">{{ msg.role === 'user' ? '你' : '助手' }}</span>
               <div :class="{ 'call-reply': msg.role === 'assistant' }">
                 <p>{{ msg.content }}</p>
-                <div v-if="msg.draft" class="call-draft-chip" :class="msg.draft.status">
-                  <span>
-                    {{ callDraftStatusLabel(msg.draft.status) }} · {{ draftCategoryIcon(msg.draft) }}
-                    {{ draftCategoryName(msg.draft) }} · {{ msg.draft.billTime }}
-                  </span>
-                  <strong :class="msg.draft.type === 2 ? 'money-income' : 'money-expense'">
-                    {{ msg.draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(msg.draft.amount) }}
-                  </strong>
-                </div>
+                <template v-for="draft in msg.drafts" :key="draft.id">
+                  <div class="call-draft-chip" :class="draft.status">
+                    <span>
+                      {{ callDraftStatusLabel(draft.status) }} · {{ draftCategoryIcon(draft) }}
+                      {{ draftCategoryName(draft) }} · {{ draft.billTime }}
+                    </span>
+                    <strong :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                      {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
+                    </strong>
+                    <div
+                      v-if="draft.status === 'pending' && callPhase === 'listening'"
+                      class="call-draft-actions"
+                    >
+                      <el-button size="small" type="primary" :icon="CircleCheck" @click="confirmVoiceDraft(draft)">
+                        确认
+                      </el-button>
+                      <el-button size="small" :icon="Close" @click="cancelVoiceDraft(draft)">取消</el-button>
+                    </div>
+                  </div>
+                </template>
               </div>
             </div>
           </template>
@@ -1015,10 +1192,10 @@ onBeforeUnmount(() => {
           <div v-else-if="callPhase === 'listening'" class="call-line user call-listening-line">
             <span class="call-role">你</span>
             <p class="call-placeholder">
-              <template v-if="callPaused">已暂停，可查看上方对话内容</template>
-              <template v-else-if="callAutoPending">正在继续对话，即将接收下一句话…</template>
-              <template v-else-if="callHistory.length">正在聆听，等待你的下一句话…</template>
-              <template v-else>点击「开始讲话」，开始语音对话…</template>
+              <template v-if="!callReady">正在连接实时语音服务…</template>
+              <template v-else-if="pttHolding">正在聆听，松开按钮结束并发送…</template>
+              <template v-else-if="callHistory.length">按住下方麦克风继续说话，松开自动发送…</template>
+              <template v-else>按住下方麦克风按钮开始说话…</template>
             </p>
           </div>
 
@@ -1033,15 +1210,17 @@ onBeforeUnmount(() => {
               <p>
                 {{ callAssistantText }}<i v-if="callPhase === 'speaking'" class="typing-caret"></i>
               </p>
-              <div v-if="callDraft" class="call-draft-chip">
-                <span>
-                  待确认草稿 · {{ draftCategoryIcon(callDraft) }}
-                  {{ draftCategoryName(callDraft) }} · {{ callDraft.billTime }}
-                </span>
-                <strong :class="callDraft.type === 2 ? 'money-income' : 'money-expense'">
-                  {{ callDraft.type === 2 ? '+' : '-' }}¥{{ formatMoney(callDraft.amount) }}
-                </strong>
-              </div>
+              <template v-for="draft in callDrafts" :key="draft.id">
+                <div class="call-draft-chip" :class="draft.status">
+                  <span>
+                    {{ callDraftStatusLabel(draft.status) }} · {{ draftCategoryIcon(draft) }}
+                    {{ draftCategoryName(draft) }} · {{ draft.billTime }}
+                  </span>
+                  <strong :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                    {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
+                  </strong>
+                </div>
+              </template>
             </div>
           </div>
         </div>
@@ -1054,26 +1233,37 @@ onBeforeUnmount(() => {
           ></i>
         </div>
 
-        <div v-if="callPhase === 'speaking'" class="call-tts-progress">
-          <span :style="{ width: `${callStreamProgress}%` }"></span>
-        </div>
-
-        <div class="call-controls">
-          <el-button
-            :type="callControlType"
-            round
-            :icon="callControlIcon"
-            @click="handleCallControl"
+        <div class="ptt-area">
+          <button
+            type="button"
+            class="ptt-button"
+            :class="{ holding: pttHolding, preparing: callMicStarting }"
+            :disabled="!callReady || callMicStarting"
+            aria-label="按住说话"
+            @pointerdown="onPttDown"
+            @pointerup="releasePtt"
+            @pointercancel="releasePtt"
+            @contextmenu.prevent
           >
-            {{ callControlLabel }}
-          </el-button>
-          <el-button type="danger" round size="large" :icon="Close" @click="endCall">
-            结束对话
-          </el-button>
+            <el-icon :size="34"><Microphone /></el-icon>
+          </button>
+          <span class="ptt-label">
+            {{
+              !callReady
+                ? '正在连接语音服务…'
+                : callMicStarting
+                  ? '正在开启麦克风…'
+                  : pttHolding
+                    ? '松开结束'
+                    : callPhase === 'thinking' || callPhase === 'speaking'
+                      ? '按住打断并说话'
+                      : '按住说话'
+            }}
+          </span>
         </div>
 
         <p class="call-footnote">
-          仿实时通话交互：流式转写与播报为界面模拟，对话、工具调用与草稿确认已接入后端 AI 服务
+          按住麦克风按钮说话，松开自动结束并发送；助手播报中按住可立即打断
         </p>
       </div>
     </section>
@@ -1101,15 +1291,15 @@ onBeforeUnmount(() => {
           <div class="capability-item">
             <span class="cap-tag asr">ASR</span>
             <div>
-              <strong>语音转文字</strong>
-              <small>录音后自动填入输入框</small>
+              <strong>本地流式语音识别</strong>
+              <small>X-ASR 480ms + Silero VAD 端点检测</small>
             </div>
           </div>
           <div class="capability-item">
             <span class="cap-tag tts">TTS</span>
             <div>
-              <strong>回复语音播报</strong>
-              <small>每条回复都可点击播报</small>
+              <strong>流式语音播报</strong>
+              <small>MiMo 真流式 PCM16 分句合成</small>
             </div>
           </div>
         </div>
@@ -1133,88 +1323,10 @@ onBeforeUnmount(() => {
       <section class="prototype-note">
         <strong>接入说明</strong>
         <p>
-          对话、工具调用、草稿确认与会话历史已接入后端，分析/工具阶段进度与回复 token 均实时推送；语音识别与播报暂为界面模拟。
+          文字对话继续使用 SSE 流式输出；实时语音通过 WebSocket 接入本地流式 ASR、流式 LLM 与 MiMo 流式 TTS，支持说话自动打断，并共用会话历史、上下文压缩、工具调用与草稿确认。
         </p>
       </section>
     </aside>
-
-    <div class="dev-dock">
-      <transition name="dev-pop">
-        <div v-if="devPanelOpen" class="dev-panel">
-          <div class="dev-panel-head">
-            <div>
-              <strong>原型调试面板</strong>
-              <small>语音对话演示控制</small>
-            </div>
-            <button type="button" class="dev-close" aria-label="关闭调试面板" @click="devPanelOpen = false">
-              <el-icon><Close /></el-icon>
-            </button>
-          </div>
-
-          <div class="dev-status">
-            <span
-              class="dev-status-dot"
-              :class="{ live: callActive && !callPaused, paused: callActive && callPaused }"
-            ></span>
-            <span>{{ devStatusText }}</span>
-          </div>
-
-          <div class="dev-label">演示内容</div>
-          <div class="dev-script-list">
-            <button
-              v-for="(script, index) in callScripts"
-              :key="index"
-              type="button"
-              class="dev-script"
-              :class="{ active: devSelectedScript === index }"
-              @click="devSelectedScript = index"
-            >
-              <strong>{{ script.label }}</strong>
-              <small>{{ script.chunks.join('') }}</small>
-            </button>
-          </div>
-
-          <div class="dev-actions">
-            <el-button
-              type="primary"
-              size="small"
-              :icon="VideoPlay"
-              :disabled="!canTriggerCall || callPaused"
-              @click="triggerDevDemo"
-            >
-              {{ callActive ? '触发选中演示' : '进入并触发演示' }}
-            </el-button>
-            <el-button
-              size="small"
-              :icon="callPaused ? VideoPlay : VideoPause"
-              :disabled="!callActive"
-              @click="toggleCallPause"
-            >
-              {{ callPaused ? '继续演示' : '暂停演示' }}
-            </el-button>
-          </div>
-          <div class="dev-actions">
-            <el-button size="small" :icon="Close" :disabled="!callActive" @click="endCall">
-              结束对话
-            </el-button>
-          </div>
-
-          <p class="dev-note">
-            开发调试用：触发后会按「记账 → 语音确认 → 统计」自动承接多轮；可随时暂停，暂停会冻结转写、分析与播报进度。
-          </p>
-        </div>
-      </transition>
-
-      <button
-        type="button"
-        class="dev-fab"
-        :class="{ active: devPanelOpen, paused: callActive && callPaused }"
-        @click="devPanelOpen = !devPanelOpen"
-      >
-        <el-icon><Setting /></el-icon>
-        <span>演示控制</span>
-      </button>
-    </div>
   </div>
 </template>
 
@@ -1300,6 +1412,27 @@ onBeforeUnmount(() => {
   margin-bottom: 18px;
   font-size: 11px;
   color: #a0acbc;
+}
+
+.history-more {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+
+.history-more button {
+  border: 1px solid #dbe6ff;
+  border-radius: 99px;
+  padding: 5px 12px;
+  background: #f5f8ff;
+  color: #5576b8;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.history-more button:hover {
+  background: #eaf1ff;
+  color: #3b6ef6;
 }
 
 .day-divider span {
@@ -1831,6 +1964,72 @@ onBeforeUnmount(() => {
   background: #edf3ff;
 }
 
+.voice-call-exit {
+  border-color: #f1d5d5;
+  color: #d9534f;
+  background: #fff5f5;
+}
+
+.voice-call-exit:hover:not(:disabled) {
+  border-color: #eab3b3;
+  color: #c0392b;
+  background: #ffecec;
+}
+
+.ptt-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.ptt-button {
+  width: 84px;
+  height: 84px;
+  border: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: linear-gradient(135deg, #3b6ef6, #38bdf8);
+  box-shadow: 0 12px 26px rgba(59, 110, 246, 0.32);
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    transform 0.12s ease,
+    box-shadow 0.12s ease,
+    background 0.12s ease;
+}
+
+.ptt-button:hover:not(:disabled) {
+  box-shadow: 0 14px 30px rgba(59, 110, 246, 0.4);
+}
+
+.ptt-button.holding,
+.ptt-button:active:not(:disabled) {
+  transform: scale(0.93);
+  background: linear-gradient(135deg, #f59e0b, #f97316);
+  box-shadow: 0 10px 24px rgba(245, 158, 11, 0.36);
+}
+
+.ptt-button.preparing {
+  background: linear-gradient(135deg, #94a3b8, #cbd5e1);
+  box-shadow: 0 10px 22px rgba(148, 163, 184, 0.3);
+}
+
+.ptt-button:disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
+.ptt-label {
+  font-size: 12px;
+  color: #6e82a2;
+}
+
 /* ---------- 仿实时语音对话 ---------- */
 .voice-call {
   flex: 1;
@@ -2056,6 +2255,17 @@ onBeforeUnmount(() => {
 .call-draft-chip strong {
   font-size: 13px;
   white-space: nowrap;
+}
+
+.call-draft-actions {
+  flex-basis: 100%;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.call-draft-actions .el-button {
+  margin-left: 0;
 }
 
 .call-draft-chip.confirmed {

@@ -1,8 +1,9 @@
 package com.javawork.SmartLedger.service;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.UUID;
+import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -26,6 +27,8 @@ import com.javawork.SmartLedger.mapper.AiChatMessageMapper;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.vo.AiChatResponse;
 import com.javawork.SmartLedger.vo.AiProgressEvent;
+import com.javawork.SmartLedger.vo.BillDraftResponse;
+import com.javawork.SmartLedger.vo.ChatHistoryPageResponse;
 import com.javawork.SmartLedger.vo.ChatMessageResponse;
 
 @Service
@@ -45,15 +48,22 @@ public class AiChatService {
 
 	private final ObjectMapper objectMapper;
 
+	private final CategoryCatalogService categoryCatalogService;
+
+	private final ChatCardMetaService chatCardMetaService;
+
 	public AiChatService(AiContextService contextService, AiChatMessageMapper messageMapper,
 			StatsService statsService, BillService billService, CategoryMapper categoryMapper,
-			ObjectMapper objectMapper) {
+			ObjectMapper objectMapper, CategoryCatalogService categoryCatalogService,
+			ChatCardMetaService chatCardMetaService) {
 		this.contextService = contextService;
 		this.messageMapper = messageMapper;
 		this.statsService = statsService;
 		this.billService = billService;
 		this.categoryMapper = categoryMapper;
 		this.objectMapper = objectMapper;
+		this.categoryCatalogService = categoryCatalogService;
+		this.chatCardMetaService = chatCardMetaService;
 	}
 
 	public AiChatResponse chat(Long userId, AiChatRequest request) {
@@ -65,6 +75,22 @@ public class AiChatService {
 		return doChat(userId, request, progressListener, null, false);
 	}
 
+	public ChatHistoryPageResponse historyPage(Long userId, String sessionId, int limit, Long beforeId) {
+		ChatHistoryPageResponse page = this.contextService.historyPage(userId, sessionId, limit, beforeId);
+		List<Long> ids = page.messages().stream().map(ChatMessageResponse::id).toList();
+		Map<Long, ChatCardMetaService.ChatCardMeta> cards = this.chatCardMetaService.load(userId, ids);
+		List<ChatMessageResponse> enriched = page.messages()
+			.stream()
+			.map((message) -> {
+				ChatCardMetaService.ChatCardMeta card = cards.get(message.id());
+				return new ChatMessageResponse(message.id(), message.role(), message.content(), message.createdAt(),
+						card == null ? List.of() : card.pendingBills(),
+						card == null ? List.of() : card.savedBills());
+			})
+			.toList();
+		return new ChatHistoryPageResponse(page.sessionId(), enriched, page.hasMore(), page.nextBeforeId());
+	}
+
 	public AiChatResponse chatStream(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
 			Consumer<String> tokenListener) {
 		return doChat(userId, request, progressListener, tokenListener, true);
@@ -73,7 +99,7 @@ public class AiChatService {
 	private AiChatResponse doChat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
 			Consumer<String> tokenListener, boolean streaming) {
 		String sessionId = StringUtils.hasText(request.sessionId()) ? request.sessionId().trim()
-				: UUID.randomUUID().toString();
+				: this.contextService.resolveAccountSessionId(userId);
 		String userMessage = request.message().trim();
 
 		ReentrantLock sessionLock = this.contextService.lockFor(userId, sessionId);
@@ -85,13 +111,15 @@ public class AiChatService {
 			AiChatSession session = this.contextService.getOrCreateSession(userId, sessionId);
 			List<AiChatMessage> rawHistory = this.contextService.loadSegmentMessages(userId, sessionId,
 					session.getContextStartId());
+			List<BillDraftResponse> pendingBills = request.effectivePendingBills();
 			String systemPrompt = this.contextService.buildSystemPrompt(session.getSummary(),
-					session.getSummaryUpdatedAt());
+					session.getSummaryUpdatedAt()) + this.categoryCatalogService.getCategoryPrompt(userId);
+			String runtimeState = this.contextService.pendingBillStatePrompt(pendingBills);
 			List<Message> promptMessages = this.contextService.buildPromptMessages(systemPrompt, rawHistory,
-					userMessage);
+					userMessage, runtimeState);
 
 			LedgerTools tools = new LedgerTools(userId, this.statsService, this.billService, this.categoryMapper,
-					this.objectMapper, request.pendingBill(),
+					this.objectMapper, pendingBills,
 					(event) -> notifyProgress(progressListener, event.stage(), event.message()));
 
 			String reply;
@@ -125,6 +153,9 @@ public class AiChatService {
 			String trimmedReply = reply.trim();
 			AiChatMessage savedUser = saveMessage(userId, sessionId, "user", userMessage);
 			AiChatMessage savedAssistant = saveMessage(userId, sessionId, "assistant", trimmedReply);
+			List<BillDraftResponse> resultPending = tools.getPendingBills();
+			List<com.javawork.SmartLedger.vo.BillResponse> resultSaved = tools.getSavedBills();
+			this.chatCardMetaService.save(userId, savedAssistant.getId(), resultPending, resultSaved);
 
 			List<AiChatMessage> newSegment = new ArrayList<>(rawHistory);
 			newSegment.add(savedUser);
@@ -132,7 +163,7 @@ public class AiChatService {
 			// 在最后一次助手回复保存后检查阈值，异步静默压缩，不阻塞本次响应
 			this.contextService.triggerCompactionIfNeeded(userId, sessionId, systemPrompt, newSegment);
 
-			return new AiChatResponse(sessionId, trimmedReply, tools.getPendingBill(), tools.getSavedBill());
+			return new AiChatResponse(sessionId, trimmedReply, resultPending, resultSaved);
 		}
 		finally {
 			sessionLock.unlock();
@@ -160,7 +191,8 @@ public class AiChatService {
 			.eq(AiChatMessage::getSessionId, sessionId.trim())
 			.orderByAsc(AiChatMessage::getId));
 		return rows.stream()
-			.map((row) -> new ChatMessageResponse(row.getId(), row.getRole(), row.getContent(), row.getCreatedAt()))
+			.map((row) -> new ChatMessageResponse(row.getId(), row.getRole(), row.getContent(), row.getCreatedAt(), null,
+					null))
 			.toList();
 	}
 

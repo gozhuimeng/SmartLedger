@@ -74,6 +74,7 @@ export interface BillDraft {
 
 export interface BillDraftInput {
   categoryId: number
+  categoryName?: string
   type: TxType
   amount: number
   billTime: string
@@ -120,6 +121,7 @@ export interface AiChatRequest {
   sessionId?: string
   message: string
   pendingBill?: BillDraftInput | null
+  pendingBills?: BillDraftInput[] | null
 }
 
 export interface AiProgressEvent {
@@ -130,8 +132,8 @@ export interface AiProgressEvent {
 export interface AiChatResponse {
   sessionId: string
   reply: string
-  pendingBill: BillDraft | null
-  savedBill: Bill | null
+  pendingBills: BillDraft[]
+  savedBills: Bill[]
 }
 
 export interface ChatHistoryMessage {
@@ -139,4 +141,13 @@ export interface ChatHistoryMessage {
   role: 'user' | 'assistant'
   content: string
   createdAt: string
+  pendingBills?: BillDraft[] | null
+  savedBills?: Bill[] | null
+}
+
+export interface AiHistoryPage {
+  sessionId: string
+  messages: ChatHistoryMessage[]
+  hasMore: boolean
+  nextBeforeId: number | null
 }

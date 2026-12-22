@@ -80,6 +80,9 @@ class AiContextServiceTest {
 		AiContextService service = service(new AiContextProperties(40, 16000, 8, 1200));
 		String withoutSummary = service.buildSystemPrompt(null, null);
 		assertThat(withoutSummary).doesNotContain("[历史对话摘要");
+		assertThat(withoutSummary).contains("语音识别（ASR）");
+		assertThat(withoutSummary).contains("向用户确认或询问");
+		assertThat(withoutSummary).contains("（用户打断）");
 
 		String withSummary = service.buildSystemPrompt("每日咖啡预算 25 元",
 				LocalDateTime.of(2026, 12, 22, 2, 30, 0));

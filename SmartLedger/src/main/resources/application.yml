@@ -49,3 +49,17 @@ app:
       max-chars: ${AI_CONTEXT_MAX_CHARS:16000}
       keep-recent-messages: ${AI_CONTEXT_KEEP_RECENT_MESSAGES:8}
       summary-max-chars: ${AI_CONTEXT_SUMMARY_MAX_CHARS:1200}
+  voice:
+    sidecar-url: ${VOICE_SIDECAR_URL:ws://127.0.0.1:8767}
+    tts-model: ${VOICE_TTS_MODEL:mimo-v2.5-tts}
+    tts-voice: ${VOICE_TTS_VOICE:冰糖}
+    tts-style: ${VOICE_TTS_STYLE:}
+    playback-rate: ${VOICE_PLAYBACK_RATE:1.0}
+    context-wait-seconds: ${VOICE_CONTEXT_WAIT_SECONDS:3}
+    tts-timeout-seconds: ${VOICE_TTS_TIMEOUT_SECONDS:60}
+    tts-first-audio-timeout-seconds: ${VOICE_TTS_FIRST_AUDIO_TIMEOUT_SECONDS:12}
+    tts-idle-timeout-seconds: ${VOICE_TTS_IDLE_TIMEOUT_SECONDS:20}
+    # 留空表示复用 spring.ai.openai.chat.options.model（当前为 deepseek-v4.1-flash）；
+    # 需要尝试其他模型时可设置 VOICE_LLM_MODEL=Qwen4-35B-A3B。
+    llm-model: ${VOICE_LLM_MODEL:}
+    llm-thinking: ${VOICE_LLM_THINKING:}

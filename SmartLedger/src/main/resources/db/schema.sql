@@ -60,3 +60,13 @@ CREATE TABLE IF NOT EXISTS ai_chat_session (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_ai_chat_session UNIQUE (user_id, session_id)
 );
+
+CREATE TABLE IF NOT EXISTS ai_chat_message_cards (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    message_id BIGINT NOT NULL,
+    saved_bills_json TEXT,
+    pending_bills_json TEXT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uk_chat_cards_message UNIQUE (message_id)
+);

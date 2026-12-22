@@ -31,6 +31,8 @@ public class CategoryService {
 
 	private final SysUserMapper userMapper;
 
+	private final CategoryCatalogService categoryCatalogService;
+
 	public List<CategoryResponse> list(Long userId, Integer type) {
 		if (type != null && type != 1 && type != 2) {
 			throw new BizException(ErrorCode.BAD_REQUEST, "收支类型只能为 1 或 2");
@@ -60,6 +62,7 @@ public class CategoryService {
 		category.setSort(100);
 		category.setPreset(0);
 		this.categoryMapper.insert(category);
+		this.categoryCatalogService.invalidate(userId);
 		return toResponse(category, 0);
 	}
 
@@ -81,6 +84,7 @@ public class CategoryService {
 			category.setColor(request.color().trim());
 		}
 		this.categoryMapper.updateById(category);
+		this.categoryCatalogService.invalidate(userId);
 		return toResponse(category, countBills(userId, categoryId));
 	}
 
@@ -91,6 +95,7 @@ public class CategoryService {
 			throw new BizException(ErrorCode.CONFLICT, "该分类下已有账单，无法删除");
 		}
 		this.categoryMapper.deleteById(categoryId);
+		this.categoryCatalogService.invalidate(userId);
 	}
 
 	/**
@@ -105,6 +110,7 @@ public class CategoryService {
 				this.categoryMapper.insert(copyFromTemplate(template, userId));
 			}
 		}
+		this.categoryCatalogService.invalidate(userId);
 	}
 
 	/**
@@ -138,6 +144,7 @@ public class CategoryService {
 					.set(Bill::getCategoryId, own.getId()));
 			}
 		}
+		this.categoryCatalogService.invalidateAll();
 	}
 
 	private List<Category> listTemplates() {
