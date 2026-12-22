@@ -3,6 +3,7 @@ import { tokenStorage } from '@/utils/storage'
 import type {
   AiChatRequest,
   AiChatResponse,
+  AiDraftUpdate,
   AiHistoryPage,
   AiProgressEvent,
   ApiResult,
@@ -133,6 +134,7 @@ export const statsApi = {
 export interface AiChatStreamHandlers {
   onStatus?: (event: AiProgressEvent) => void
   onToken?: (token: string) => void
+  onDraftUpdate?: (update: AiDraftUpdate) => void
 }
 
 function wait(ms: number): Promise<void> {
@@ -240,6 +242,11 @@ export const aiApi = {
           const event = parsed as { content?: string }
           if (typeof event?.content === 'string' && event.content) {
             handlers.onToken?.(event.content)
+          }
+        } else if (eventName === 'draft_update') {
+          const update = parsed as AiDraftUpdate
+          if (update && Array.isArray(update.pendingBills) && Array.isArray(update.savedBills)) {
+            handlers.onDraftUpdate?.(update)
           }
         } else if (eventName === 'done') {
           const result = parsed as ApiResult<AiChatResponse>

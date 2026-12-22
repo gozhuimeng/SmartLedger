@@ -85,6 +85,13 @@ public class AiController {
 				catch (Exception ignored) {
 					// 客户端断开或 token 发送失败时继续消费模型流，最终结果发送失败会结束连接
 				}
+			}, (update) -> {
+				try {
+					sendEvent(emitter, "draft_update", update);
+				}
+				catch (Exception ignored) {
+					// 客户端断开或草稿事件发送失败时继续完成对话
+				}
 			});
 			try {
 				sendEvent(emitter, "done", Result.ok(response));

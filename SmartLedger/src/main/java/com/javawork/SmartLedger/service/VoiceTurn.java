@@ -39,8 +39,9 @@ import com.javawork.SmartLedger.vo.BillDraftResponse;
 import com.javawork.SmartLedger.vo.BillResponse;
 
 /**
- * 单轮实时语音助手回复：复用现有上下文/工具/草稿链路，LLM 流式文本按标点分句送入流式 TTS，
- * 支持语音自动打断；被打断的部分回复以“（用户打断）”标记后保存到会话上下文。
+ * 单轮实时语音助手回复：复用现有上下文/工具/草稿链路，LLM 流式文本按标点分句送入流式 TTS。
+ * 只有 LLM 尚未完成输出时被打断，才把部分回复标记为“（用户打断）”；
+ * LLM 已完整输出、仅在 TTS 播报阶段被打断时保存完整回复，不算用户打断。
  */
 public class VoiceTurn {
 
@@ -181,8 +182,11 @@ public class VoiceTurn {
 			}
 		});
 
+		tools.setDraftChangeListener(() -> this.port.onDraftUpdate(tools.getPendingBills(), tools.getSavedBills()));
+
 		VoiceTextChunker chunker = new VoiceTextChunker();
 		CountDownLatch llmDone = new CountDownLatch(1);
+		AtomicBoolean llmCompleted = new AtomicBoolean(false);
 		this.port.sendEvent(Map.of("type", "assistant_start"));
 		this.port.sendEvent(Map.of("type", "assistant_status", "stage", "analyzing", "message", "正在分析你的问题…"));
 
@@ -197,6 +201,7 @@ public class VoiceTurn {
 				})
 				.doOnComplete(() -> {
 					if (!this.interrupted.get()) {
+						llmCompleted.set(true);
 						List<String> rest = chunker.flush();
 						for (String chunk : rest) {
 							this.ttsQueue.offer(new TtsChunk(chunk));
@@ -247,10 +252,11 @@ public class VoiceTurn {
 		}
 
 		boolean wasInterrupted = this.interrupted.get();
+		boolean llmInterrupted = wasInterrupted && !llmCompleted.get();
 		Throwable error = this.llmError.get();
 		String replyText = this.reply.toString().trim();
 		String persistedReply = replyText;
-		if (wasInterrupted && StringUtils.hasText(replyText) && !replyText.endsWith(INTERRUPT_MARKER)) {
+		if (llmInterrupted && StringUtils.hasText(replyText) && !replyText.endsWith(INTERRUPT_MARKER)) {
 			persistedReply = replyText + INTERRUPT_MARKER;
 		}
 		if (error != null && !wasInterrupted) {
@@ -278,7 +284,7 @@ public class VoiceTurn {
 		Map<String, Object> done = new LinkedHashMap<>();
 		done.put("type", "assistant_done");
 		done.put("reply", persistedReply);
-		done.put("interrupted", wasInterrupted);
+		done.put("interrupted", llmInterrupted);
 		done.put("pendingBills", pendingBills);
 		done.put("savedBills", savedBills);
 		done.put("pendingBill", pendingBills.isEmpty() ? null : pendingBills.get(0));

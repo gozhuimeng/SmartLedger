@@ -59,6 +59,7 @@ const MESSAGE_PAGE_SIZE = 20
 const hasMoreHistory = ref(false)
 const historyNextBeforeId = ref<number | null>(null)
 const loadingOlderMessages = ref(false)
+const liveDrafts = ref<ChatDraft[]>([])
 
 const sessionId = ref('')
 const historyLoading = ref(false)
@@ -73,13 +74,6 @@ const assistantStageDetail = computed(() => {
   return '正在理解你的问题并决定下一步操作…'
 })
 const messageListRef = ref<HTMLElement | null>(null)
-
-const quickPrompts = [
-  '我本月花了多少？',
-  '帮我记一笔：昨天打车 32 元',
-  '分析一下我的消费结构',
-  '你好，你能做什么？',
-]
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
@@ -145,6 +139,7 @@ async function loadHistory() {
     if (page.sessionId) sessionId.value = page.sessionId
     hasMoreHistory.value = page.hasMore
     historyNextBeforeId.value = page.nextBeforeId
+    liveDrafts.value = []
     if (page.messages.length > 0) {
       messages.value = page.messages.map(historyRowToMessage)
       rebuildDrafts()
@@ -197,8 +192,13 @@ function activePendingDrafts(): ChatDraft[] {
       if (draft.status === 'pending') result.push(draft)
     }
   }
+  for (const draft of liveDrafts.value) {
+    if (draft.status === 'pending') result.push(draft)
+  }
   return result
 }
+
+const pendingDrafts = computed(() => activePendingDrafts())
 
 function toDraftPayload(draft: ChatDraft): BillDraftInput {
   return {
@@ -238,7 +238,8 @@ function rebuildDrafts() {
     for (const bill of saved) {
       let target = allDrafts.find((draft) => draft.status === 'pending' && draftMatchesBill(draft, bill))
       if (!target) {
-        target = allDrafts.find((draft) => draft.status === 'pending')
+        const activePending = allDrafts.filter((draft) => draft.status === 'pending')
+        if (activePending.length === 1) target = activePending[0]
       }
       if (target) {
         target.status = 'confirmed'
@@ -291,6 +292,7 @@ async function requestChat(
   handlers: {
     onStatus?: (event: AiProgressEvent) => void
     onToken?: (token: string) => void
+    onDraftUpdate?: (update: { pendingBills: BillDraft[]; savedBills: Bill[] }) => void
   } = {},
 ): Promise<AiChatResponse> {
   const pending = activePendingDrafts()
@@ -316,6 +318,7 @@ function appendAssistantMessage(response: AiChatResponse) {
     pendingBillsMeta: response.pendingBills ?? [],
   })
   rebuildDrafts()
+  liveDrafts.value = []
 }
 
 async function sendChatTurn(
@@ -326,6 +329,7 @@ async function sendChatTurn(
   if (sending.value) return null
   sending.value = true
   streamingText.value = ''
+  liveDrafts.value = []
   assistantStage.value = 'analyzing'
   assistantStageText.value = options.confirmExpected ? '正在确认并记录账单…' : '正在分析你的问题…'
   messages.value.push({
@@ -351,6 +355,9 @@ async function sendChatTurn(
         streamingText.value += token
         void scrollToBottom()
       },
+      onDraftUpdate: (update) => {
+        applyLiveDraftUpdate(update.savedBills ?? [], update.pendingBills ?? [])
+      },
     })
     appendAssistantMessage(response)
     if (options.confirmExpected) {
@@ -362,6 +369,7 @@ async function sendChatTurn(
     }
     return response
   } catch (error) {
+    liveDrafts.value = []
     ElMessage.error(error instanceof Error ? error.message : 'AI 服务暂时不可用，请稍后重试')
     if (options.restoreInput && source === 'text') input.value = content
     return null
@@ -411,7 +419,6 @@ function confirmVoiceDraft(draft: ChatDraft) {
   callThinkingStage.value = 'analyzing'
   callThinkingText.value = '正在确认并保存账单…'
   callAssistantText.value = ''
-  callDrafts.value = []
   callDraftSavedBills = []
   callDraftPendingBills = []
   voiceClient.sendControl({ type: 'text_turn', text: target })
@@ -422,14 +429,7 @@ function confirmVoiceDraft(draft: ChatDraft) {
 function cancelVoiceDraft(draft: ChatDraft) {
   if (draft.status !== 'pending') return
   draft.status = 'cancelled'
-  callDrafts.value = callDrafts.value.map((item) => (item.id === draft.id ? draft : item))
-  const remaining: BillDraftInput[] = []
-  for (const item of activePendingDrafts()) remaining.push(toDraftPayload(item))
-  for (const item of callDrafts.value) {
-    if (item.status === 'pending' && !remaining.some((p) => p.billTime === item.billTime && p.amount === item.amount && p.categoryId === item.categoryId)) {
-      remaining.push(toDraftPayload(item))
-    }
-  }
+  const remaining = activePendingDrafts().map(toDraftPayload)
   voiceClient?.sendControl({ type: 'set_pending_bills', pendingBills: remaining })
   ElMessage.info('已取消待确认草稿')
 }
@@ -450,12 +450,6 @@ function draftStatusLabel(status: ChatDraft['status']): string {
   if (status === 'confirmed') return '已入账'
   if (status === 'cancelled') return '已取消'
   return '待确认'
-}
-
-function draftTagType(status: ChatDraft['status']): 'success' | 'info' | 'warning' {
-  if (status === 'confirmed') return 'success'
-  if (status === 'cancelled') return 'info'
-  return 'warning'
 }
 
 // ---------- 实时语音对话（本地 ASR + 流式 LLM + 流式 TTS） ----------
@@ -479,7 +473,6 @@ const callThinkingStage = ref<CallThinkingStage>('analyzing')
 const callThinkingText = ref('正在分析你的问题…')
 const callPartialText = ref('')
 const callAssistantText = ref('')
-const callDrafts = ref<ChatDraft[]>([])
 const callHistoryStart = ref(0)
 const callTranscriptRef = ref<HTMLElement | null>(null)
 let callDraftSavedBills: Bill[] = []
@@ -488,26 +481,6 @@ let voiceClient: VoiceClient | null = null
 let lastVoiceErrorAt = 0
 
 const callHistory = computed(() => messages.value.slice(callHistoryStart.value))
-
-const callTitle = computed(() => {
-  if (callPhase.value === 'thinking') {
-    return callThinkingStage.value === 'analyzing' ? '正在分析' : '正在处理'
-  }
-  if (callPhase.value === 'speaking') return '正在播报'
-  if (callMicStarting.value) return '正在准备麦克风'
-  return pttHolding.value ? '正在聆听' : '按住说话'
-})
-
-const callHint = computed(() => {
-  if (!callReady.value) return '正在连接实时语音服务…'
-  if (callMicStarting.value) return '正在开启麦克风，请稍候…'
-  if (callPhase.value === 'thinking') return callThinkingText.value
-  if (callPhase.value === 'speaking') return '正在播报；按住下方麦克风可立即打断并说话'
-  if (callPartialText.value) return '正在实时识别你的语音，松开按钮结束…'
-  if (pttHolding.value) return '正在聆听，松开按钮结束并发送…'
-  if (callHistory.value.length) return '按住下方麦克风继续说话，松开自动发送'
-  return '按住下方麦克风说话，松开自动发送'
-})
 
 function scrollCallTranscript() {
   nextTick(() => {
@@ -534,10 +507,15 @@ function eventSavedBills(event: VoiceServerEvent): Bill[] {
   return legacy ? [legacy] : []
 }
 
-function applyLiveVoiceDraftUpdate(savedBills: Bill[], pendingBills: BillDraft[]) {
+/**
+ * 工具执行过程中收到实时草稿快照：立刻把已有草稿转换为已入账/更新，
+ * 并把新建草稿放入临时草稿区，无需等 LLM 文本或 TTS 播报结束。
+ */
+function applyLiveDraftUpdate(savedBills: Bill[], pendingBills: BillDraft[]) {
   for (const bill of savedBills) {
     const pendingDrafts = activePendingDrafts()
-    const target = pendingDrafts.find((draft) => draftMatchesBill(draft, bill)) ?? pendingDrafts[0]
+    let target = pendingDrafts.find((draft) => draftMatchesBill(draft, bill))
+    if (!target && pendingDrafts.length === 1) target = pendingDrafts[0]
     if (target) {
       target.status = 'confirmed'
       target.categoryId = bill.categoryId
@@ -549,23 +527,25 @@ function applyLiveVoiceDraftUpdate(savedBills: Bill[], pendingBills: BillDraft[]
       target.source = bill.source
     }
   }
-  const active = activePendingDrafts()
   for (let index = 0; index < pendingBills.length; index += 1) {
+    const active = activePendingDrafts()
     if (active[index]) {
       Object.assign(active[index], toChatDraft(pendingBills[index], active[index].id))
       active[index].status = 'pending'
+    } else {
+      liveDrafts.value.push(toChatDraft(pendingBills[index]))
     }
   }
-  for (let index = pendingBills.length; index < active.length; index += 1) {
-    active[index].status = 'cancelled'
+  const remainingActive = activePendingDrafts()
+  for (let index = pendingBills.length; index < remainingActive.length; index += 1) {
+    remainingActive[index].status = 'cancelled'
   }
-  callDrafts.value = pendingBills.slice(active.length).map((draft) => toChatDraft(draft))
 }
 
 function resetCallDisplay() {
   callPartialText.value = ''
   callAssistantText.value = ''
-  callDrafts.value = []
+  liveDrafts.value = []
   callDraftSavedBills = []
   callDraftPendingBills = []
   callThinkingStage.value = 'analyzing'
@@ -586,20 +566,17 @@ function handleVoiceEvent(event: VoiceServerEvent) {
       callPartialText.value = ''
       callPhase.value = 'listening'
       callAssistantText.value = ''
-      callDrafts.value = []
       scrollCallTranscript()
       break
     case 'barge_in':
       callPhase.value = 'listening'
       callAssistantText.value = ''
-      callDrafts.value = []
       scrollCallTranscript()
       break
     case 'asr_partial':
       callPartialText.value = text
       callPhase.value = 'listening'
       callAssistantText.value = ''
-      callDrafts.value = []
       scrollCallTranscript()
       break
     case 'asr_final': {
@@ -620,7 +597,6 @@ function handleVoiceEvent(event: VoiceServerEvent) {
       callThinkingStage.value = 'analyzing'
       callThinkingText.value = '正在分析你的问题…'
       callAssistantText.value = ''
-      callDrafts.value = []
       scrollToBottom()
       scrollCallTranscript()
       break
@@ -630,7 +606,6 @@ function handleVoiceEvent(event: VoiceServerEvent) {
       callThinkingStage.value = 'analyzing'
       callThinkingText.value = '正在分析你的问题…'
       callAssistantText.value = ''
-      callDrafts.value = []
       scrollCallTranscript()
       break
     case 'assistant_status': {
@@ -652,7 +627,7 @@ function handleVoiceEvent(event: VoiceServerEvent) {
       const pendingBills = eventPendingBills(event)
       callDraftSavedBills = savedBills
       callDraftPendingBills = pendingBills
-      applyLiveVoiceDraftUpdate(savedBills, pendingBills)
+      applyLiveDraftUpdate(savedBills, pendingBills)
       scrollCallTranscript()
       break
     }
@@ -680,9 +655,9 @@ function handleVoiceEvent(event: VoiceServerEvent) {
         })
         rebuildDrafts()
       }
+      liveDrafts.value = []
       callAssistantText.value = ''
       callPartialText.value = ''
-      callDrafts.value = []
       callDraftSavedBills = []
       callDraftPendingBills = []
       callPhase.value = 'listening'
@@ -864,7 +839,6 @@ function onPttDown(event: PointerEvent) {
     client.flushPlayback()
     callPhase.value = 'listening'
     callAssistantText.value = ''
-    callDrafts.value = []
   }
   callMicStarting.value = true
   void client
@@ -1001,51 +975,22 @@ onBeforeUnmount(() => {
             </div>
 
             <template v-for="draft in msg.drafts" :key="draft.id">
-              <div class="draft-card" :class="draft.status">
-                <div class="draft-head">
-                  <div class="draft-title">
-                    <el-icon><MagicStick /></el-icon>
-                    <strong>{{ draft.status === 'confirmed' ? '已入账账单' : '待确认账单' }}</strong>
-                  </div>
-                  <el-tag :type="draftTagType(draft.status)" effect="light" round size="small">
-                    {{ draftStatusLabel(draft.status) }}
-                  </el-tag>
-                </div>
-
-                <div class="draft-body">
-                  <div class="draft-category">
-                    <span
-                      class="draft-icon"
-                      :style="{ background: `${draftCategoryColor(draft)}1f` }"
-                    >
-                      {{ draftCategoryIcon(draft) }}
+              <div v-if="draft.status !== 'pending'" class="draft-receipt" :class="draft.status">
+                <span class="draft-receipt-icon" :style="{ background: `${draftCategoryColor(draft)}1f` }">
+                  {{ draftCategoryIcon(draft) }}
+                </span>
+                <div class="draft-receipt-main">
+                  <div class="draft-receipt-line">
+                    <strong>{{ draftCategoryName(draft) }}</strong>
+                    <span :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                      {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
                     </span>
-                    <div>
-                      <strong>{{ draftCategoryName(draft) }}</strong>
-                      <small>{{ draft.type === 1 ? '支出' : '收入' }} · {{ SOURCE_LABEL[draft.source] }}</small>
-                    </div>
                   </div>
-                  <strong class="draft-amount" :class="draft.type === 2 ? 'money-income' : 'money-expense'">
-                    {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
-                  </strong>
+                  <small>
+                    {{ draft.billTime }} · {{ SOURCE_LABEL[draft.source] }}<template v-if="draft.remark"> · {{ draft.remark }}</template>
+                  </small>
                 </div>
-
-                <div class="draft-meta">
-                  <span>{{ draft.billTime }}</span>
-                  <span class="draft-remark">{{ draft.remark }}</span>
-                </div>
-
-                <div v-if="draft.status === 'pending'" class="draft-actions">
-                  <el-button
-                    type="primary"
-                    :icon="CircleCheck"
-                    :disabled="sending"
-                    @click="confirmDraft(draft)"
-                  >
-                    确认记账
-                  </el-button>
-                  <el-button :icon="Close" @click="cancelDraft(draft)">取消</el-button>
-                </div>
+                <span class="draft-receipt-status">{{ draftStatusLabel(draft.status) }}</span>
               </div>
             </template>
           </div>
@@ -1074,16 +1019,48 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="mobile-prompts">
-        <button
-          v-for="prompt in quickPrompts.slice(0, 3)"
-          :key="prompt"
-          type="button"
-          :disabled="sending"
-          @click="sendMessage(prompt)"
-        >
-          {{ prompt }}
-        </button>
+      <div v-if="pendingDrafts.length" class="draft-dock" aria-label="待确认草稿">
+        <div class="draft-dock-head">
+          <span><el-icon><MagicStick /></el-icon> 待确认草稿 <em>{{ pendingDrafts.length }}</em></span>
+          <small>确认后才会入账</small>
+        </div>
+        <div class="draft-dock-list">
+          <div v-for="draft in pendingDrafts" :key="draft.id" class="draft-dock-item">
+            <span class="draft-dock-icon" :style="{ background: `${draftCategoryColor(draft)}1f` }">
+              {{ draftCategoryIcon(draft) }}
+            </span>
+            <div class="draft-dock-main">
+              <div class="draft-dock-line">
+                <strong>{{ draftCategoryName(draft) }}</strong>
+                <span :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                  {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
+                </span>
+              </div>
+              <small>{{ draft.billTime }} · {{ SOURCE_LABEL[draft.source] }}<template v-if="draft.remark"> · {{ draft.remark }}</template></small>
+            </div>
+            <div class="draft-dock-actions">
+              <el-button
+                type="primary"
+                size="small"
+                round
+                :icon="CircleCheck"
+                :disabled="sending"
+                @click="confirmDraft(draft)"
+              >
+                确认
+              </el-button>
+              <el-button
+                size="small"
+                circle
+                :icon="Close"
+                :disabled="sending"
+                title="取消草稿"
+                aria-label="取消草稿"
+                @click="cancelDraft(draft)"
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="composer">
@@ -1144,16 +1121,6 @@ onBeforeUnmount(() => {
       </template>
 
       <div v-else class="voice-call" :class="`phase-${callPhase}`">
-        <div class="call-stage">
-          <div class="call-orb">
-            <span class="orb-ring"></span>
-            <span class="orb-ring ring-2"></span>
-            <el-icon :size="34"><Headset /></el-icon>
-          </div>
-          <h2>{{ callTitle }}</h2>
-          <p>{{ callHint }}</p>
-        </div>
-
         <div ref="callTranscriptRef" class="call-transcript">
           <template v-for="msg in callHistory" :key="msg.id">
             <div class="call-line" :class="msg.role">
@@ -1161,7 +1128,7 @@ onBeforeUnmount(() => {
               <div :class="{ 'call-reply': msg.role === 'assistant' }">
                 <p>{{ msg.content }}</p>
                 <template v-for="draft in msg.drafts" :key="draft.id">
-                  <div class="call-draft-chip" :class="draft.status">
+                  <div v-if="draft.status !== 'pending'" class="call-draft-chip" :class="draft.status">
                     <span>
                       {{ callDraftStatusLabel(draft.status) }} · {{ draftCategoryIcon(draft) }}
                       {{ draftCategoryName(draft) }} · {{ draft.billTime }}
@@ -1169,15 +1136,6 @@ onBeforeUnmount(() => {
                     <strong :class="draft.type === 2 ? 'money-income' : 'money-expense'">
                       {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
                     </strong>
-                    <div
-                      v-if="draft.status === 'pending' && callPhase === 'listening'"
-                      class="call-draft-actions"
-                    >
-                      <el-button size="small" type="primary" :icon="CircleCheck" @click="confirmVoiceDraft(draft)">
-                        确认
-                      </el-button>
-                      <el-button size="small" :icon="Close" @click="cancelVoiceDraft(draft)">取消</el-button>
-                    </div>
                   </div>
                 </template>
               </div>
@@ -1210,27 +1168,52 @@ onBeforeUnmount(() => {
               <p>
                 {{ callAssistantText }}<i v-if="callPhase === 'speaking'" class="typing-caret"></i>
               </p>
-              <template v-for="draft in callDrafts" :key="draft.id">
-                <div class="call-draft-chip" :class="draft.status">
-                  <span>
-                    {{ callDraftStatusLabel(draft.status) }} · {{ draftCategoryIcon(draft) }}
-                    {{ draftCategoryName(draft) }} · {{ draft.billTime }}
-                  </span>
-                  <strong :class="draft.type === 2 ? 'money-income' : 'money-expense'">
-                    {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
-                  </strong>
-                </div>
-              </template>
             </div>
           </div>
         </div>
 
-        <div class="call-wave" :class="{ active: callPhase === 'listening' || callPhase === 'speaking' }">
-          <i
-            v-for="n in 32"
-            :key="n"
-            :style="{ animationDelay: `${(n % 8) * 0.07}s`, animationDuration: `${0.7 + (n % 5) * 0.08}s` }"
-          ></i>
+        <div v-if="pendingDrafts.length" class="draft-dock in-call" aria-label="待确认草稿">
+          <div class="draft-dock-head">
+            <span><el-icon><MagicStick /></el-icon> 待确认草稿 <em>{{ pendingDrafts.length }}</em></span>
+            <small>确认后才会入账</small>
+          </div>
+          <div class="draft-dock-list">
+            <div v-for="draft in pendingDrafts" :key="draft.id" class="draft-dock-item">
+              <span class="draft-dock-icon" :style="{ background: `${draftCategoryColor(draft)}1f` }">
+                {{ draftCategoryIcon(draft) }}
+              </span>
+              <div class="draft-dock-main">
+                <div class="draft-dock-line">
+                  <strong>{{ draftCategoryName(draft) }}</strong>
+                  <span :class="draft.type === 2 ? 'money-income' : 'money-expense'">
+                    {{ draft.type === 2 ? '+' : '-' }}¥{{ formatMoney(draft.amount) }}
+                  </span>
+                </div>
+                <small>{{ draft.billTime }} · {{ SOURCE_LABEL[draft.source] }}<template v-if="draft.remark"> · {{ draft.remark }}</template></small>
+              </div>
+              <div class="draft-dock-actions">
+                <el-button
+                  type="primary"
+                  size="small"
+                  round
+                  :icon="CircleCheck"
+                  :disabled="callPhase !== 'listening'"
+                  @click="confirmVoiceDraft(draft)"
+                >
+                  确认
+                </el-button>
+                <el-button
+                  size="small"
+                  circle
+                  :icon="Close"
+                  :disabled="callPhase !== 'listening'"
+                  title="取消草稿"
+                  aria-label="取消草稿"
+                  @click="cancelVoiceDraft(draft)"
+                />
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="ptt-area">
@@ -1245,7 +1228,21 @@ onBeforeUnmount(() => {
             @pointercancel="releasePtt"
             @contextmenu.prevent
           >
-            <el-icon :size="34"><Microphone /></el-icon>
+            <span
+              class="ptt-spectrum"
+              :class="{ active: callPhase === 'listening' || callPhase === 'speaking' }"
+              aria-hidden="true"
+            >
+              <i
+                v-for="n in 9"
+                :key="n"
+                :style="{
+                  animationDelay: `${(n - 1) * 0.07}s`,
+                  animationDuration: `${0.7 + (n % 4) * 0.08}s`,
+                }"
+              ></i>
+            </span>
+            <el-icon class="ptt-icon" :size="24"><Microphone /></el-icon>
           </button>
           <span class="ptt-label">
             {{
@@ -1262,79 +1259,19 @@ onBeforeUnmount(() => {
           </span>
         </div>
 
-        <p class="call-footnote">
-          按住麦克风按钮说话，松开自动结束并发送；助手播报中按住可立即打断
-        </p>
       </div>
     </section>
 
-    <aside class="assistant-side">
-      <section class="panel-card side-card profile-card">
-        <div class="profile-head">
-          <div class="profile-icon">
-            <el-icon :size="22"><ChatDotRound /></el-icon>
-          </div>
-          <div>
-            <strong>记账智能体</strong>
-            <p>自然语言优先的个人财务助手</p>
-          </div>
-        </div>
-
-        <div class="capability-list">
-          <div class="capability-item">
-            <span class="cap-tag llm">LLM</span>
-            <div>
-              <strong>对话与工具调用</strong>
-              <small>生成账单草稿、查询统计</small>
-            </div>
-          </div>
-          <div class="capability-item">
-            <span class="cap-tag asr">ASR</span>
-            <div>
-              <strong>本地流式语音识别</strong>
-              <small>X-ASR 480ms + Silero VAD 端点检测</small>
-            </div>
-          </div>
-          <div class="capability-item">
-            <span class="cap-tag tts">TTS</span>
-            <div>
-              <strong>流式语音播报</strong>
-              <small>MiMo 真流式 PCM16 分句合成</small>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="panel-card side-card">
-        <div class="side-title">快捷指令</div>
-        <div class="side-prompts">
-          <button
-            v-for="prompt in quickPrompts"
-            :key="prompt"
-            type="button"
-            :disabled="sending"
-            @click="sendMessage(prompt)"
-          >
-            <span>{{ prompt }}</span>
-          </button>
-        </div>
-      </section>
-
-      <section class="prototype-note">
-        <strong>接入说明</strong>
-        <p>
-          文字对话继续使用 SSE 流式输出；实时语音通过 WebSocket 接入本地流式 ASR、流式 LLM 与 MiMo 流式 TTS，支持说话自动打断，并共用会话历史、上下文压缩、工具调用与草稿确认。
-        </p>
-      </section>
-    </aside>
   </div>
 </template>
 
 <style scoped>
 .assistant-page {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 840px;
+  margin: 0 auto;
   height: calc(100vh - 132px);
   min-height: 560px;
 }
@@ -1559,6 +1496,221 @@ onBeforeUnmount(() => {
   background: linear-gradient(90deg, #3b6ef6, #38bdf8);
   border-radius: 99px;
   transition: width 0.08s linear;
+}
+
+.draft-receipt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 7px;
+  padding: 7px 9px;
+  border: 1px solid #d8e5ff;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 3px 10px rgba(59, 110, 246, 0.05);
+}
+
+.draft-receipt.confirmed {
+  border-color: #c9eed8;
+  background: #f8fdf9;
+  box-shadow: none;
+}
+
+.draft-receipt.cancelled {
+  opacity: 0.7;
+  box-shadow: none;
+}
+
+.draft-receipt-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+}
+
+.draft-receipt-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.draft-receipt-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #22324b;
+}
+
+.draft-receipt-line strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.draft-receipt-line span {
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.draft-receipt-main small {
+  display: block;
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: #8a98ab;
+}
+
+.draft-receipt-status {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 99px;
+  background: #e8f8ef;
+  color: #287a49;
+  font-size: 10px;
+}
+
+.draft-receipt.cancelled .draft-receipt-status {
+  background: #eef2f7;
+  color: #7d8ea6;
+}
+
+.draft-dock {
+  flex-shrink: 0;
+  width: 100%;
+  padding: 7px 14px 8px;
+  border-top: 1px solid #e5eefb;
+  background: linear-gradient(180deg, #f9fbff 0%, #f3f8ff 100%);
+}
+
+.draft-dock.in-call {
+  width: min(680px, 100%);
+  margin-top: 10px;
+  border: 1px solid #e1eaf8;
+  border-radius: 12px;
+  box-shadow: 0 5px 16px rgba(23, 35, 59, 0.04);
+}
+
+.draft-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 11px;
+  color: #365b9e;
+}
+
+.draft-dock-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 650;
+}
+
+.draft-dock-head em {
+  font-style: normal;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #e7f0ff;
+  color: #3b6ef6;
+  font-size: 10px;
+}
+
+.draft-dock-head small {
+  font-size: 10px;
+  color: #93a1b5;
+}
+
+.draft-dock-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: min(140px, 21dvh);
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+}
+
+.draft-dock-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px;
+  border: 1px solid #e1eaf8;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.draft-dock-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+}
+
+.draft-dock-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.draft-dock-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #22324b;
+}
+
+.draft-dock-line strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+
+.draft-dock-line span {
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.draft-dock-main small {
+  display: block;
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: #8a98ab;
+}
+
+.draft-dock-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.draft-dock-actions .el-button {
+  height: 26px;
+  margin-left: 0;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.draft-dock-actions .el-button.is-circle {
+  width: 26px;
+  padding: 0;
 }
 
 .draft-card {
@@ -1805,10 +1957,6 @@ onBeforeUnmount(() => {
   }
 }
 
-.mobile-prompts {
-  display: none;
-}
-
 .composer {
   flex-shrink: 0;
   padding: 12px 16px 13px;
@@ -1977,20 +2125,24 @@ onBeforeUnmount(() => {
 }
 
 .ptt-area {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  margin-top: 18px;
+  gap: 5px;
+  margin-top: 8px;
 }
 
 .ptt-button {
-  width: 84px;
-  height: 84px;
+  position: relative;
+  width: 70px;
+  height: 70px;
+  overflow: hidden;
   border: none;
   border-radius: 50%;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   color: #fff;
   background: linear-gradient(135deg, #3b6ef6, #38bdf8);
   box-shadow: 0 12px 26px rgba(59, 110, 246, 0.32);
@@ -2020,13 +2172,68 @@ onBeforeUnmount(() => {
   box-shadow: 0 10px 22px rgba(148, 163, 184, 0.3);
 }
 
+.phase-thinking .ptt-button:not(.holding):not(.preparing) {
+  background: linear-gradient(135deg, #6366f1, #818cf8);
+  box-shadow: 0 12px 26px rgba(99, 102, 241, 0.3);
+}
+
+.phase-speaking .ptt-button:not(.holding):not(.preparing) {
+  background: linear-gradient(135deg, #0ea58f, #22c55e);
+  box-shadow: 0 12px 26px rgba(22, 163, 74, 0.28);
+}
+
 .ptt-button:disabled {
   opacity: 0.68;
   cursor: not-allowed;
 }
 
+.ptt-icon {
+  position: relative;
+  z-index: 1;
+  transform: translateY(-5px);
+  filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.18));
+}
+
+.ptt-spectrum {
+  position: absolute;
+  left: 50%;
+  bottom: 9px;
+  z-index: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  height: 13px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.ptt-spectrum i {
+  width: 2px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.ptt-spectrum.active i {
+  background: rgba(255, 255, 255, 0.92);
+  animation: pttWave 0.75s ease-in-out infinite;
+}
+
+@keyframes pttWave {
+  0%,
+  100% {
+    height: 3px;
+    opacity: 0.55;
+  }
+  50% {
+    height: 12px;
+    opacity: 1;
+  }
+}
+
 .ptt-label {
-  font-size: 12px;
+  font-size: 11px;
   color: #6e82a2;
 }
 
@@ -2038,95 +2245,21 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 24px 24px 16px;
+  justify-content: center;
+  justify-content: safe center;
+  padding: 14px 18px 10px;
   background:
     radial-gradient(circle at 50% 8%, rgba(59, 110, 246, 0.08), transparent 32%),
     linear-gradient(180deg, #f8fbff 0%, #f5f8fd 100%);
 }
 
-.call-stage {
-  max-width: 560px;
-  text-align: center;
-}
-
-.call-orb {
-  position: relative;
-  width: 88px;
-  height: 88px;
-  margin: 4px auto 0;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: linear-gradient(135deg, #3b6ef6, #38bdf8);
-  box-shadow: 0 14px 34px rgba(59, 110, 246, 0.32);
-  transition:
-    background 0.3s,
-    box-shadow 0.3s;
-}
-
-.orb-ring {
-  position: absolute;
-  inset: -10px;
-  border-radius: 50%;
-  border: 1.5px solid rgba(59, 110, 246, 0.28);
-  animation: orbPulse 2.4s ease-out infinite;
-}
-
-.ring-2 {
-  animation-delay: 1.2s;
-}
-
-.phase-thinking .call-orb {
-  background: linear-gradient(135deg, #6366f1, #818cf8);
-  box-shadow: 0 14px 34px rgba(99, 102, 241, 0.3);
-}
-
-.phase-thinking .orb-ring {
-  animation-duration: 1.3s;
-  border-color: rgba(99, 102, 241, 0.3);
-}
-
-.phase-speaking .call-orb {
-  background: linear-gradient(135deg, #0ea58f, #22c55e);
-  box-shadow: 0 14px 34px rgba(22, 163, 74, 0.28);
-}
-
-.phase-speaking .orb-ring {
-  border-color: rgba(22, 163, 74, 0.28);
-}
-
-@keyframes orbPulse {
-  0% {
-    transform: scale(0.92);
-    opacity: 0.85;
-  }
-  100% {
-    transform: scale(1.38);
-    opacity: 0;
-  }
-}
-
-.call-stage h2 {
-  margin: 18px 0 6px;
-  font-size: 20px;
-  font-weight: 750;
-  color: #182740;
-}
-
-.call-stage p {
-  margin: 0;
-  min-height: 20px;
-  font-size: 13px;
-  color: #7c8ca3;
-}
-
 .call-transcript {
+  flex: 1 1 120px;
   width: min(680px, 100%);
-  min-height: 92px;
-  max-height: 280px;
+  min-height: 88px;
+  max-height: min(420px, 52dvh);
   overflow-y: auto;
-  margin-top: 18px;
+  margin-top: 0;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -2278,43 +2411,6 @@ onBeforeUnmount(() => {
   opacity: 0.65;
 }
 
-.call-wave {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 40px;
-  margin-top: 14px;
-}
-
-.call-wave i {
-  width: 3px;
-  height: 5px;
-  border-radius: 99px;
-  background: #c7d5f3;
-}
-
-.call-wave.active i {
-  background: #3b6ef6;
-  animation: callWave 0.8s ease-in-out infinite;
-}
-
-.phase-speaking .call-wave.active i {
-  background: #16a34a;
-}
-
-@keyframes callWave {
-  0%,
-  100% {
-    height: 5px;
-    opacity: 0.55;
-  }
-  50% {
-    height: 28px;
-    opacity: 1;
-  }
-}
-
 .call-tts-progress {
   width: min(420px, 76%);
   height: 4px;
@@ -2341,16 +2437,7 @@ onBeforeUnmount(() => {
   margin-top: 16px;
 }
 
-.call-footnote {
-  margin: 12px 0 0;
-  text-align: center;
-  font-size: 10px;
-  line-height: 1.65;
-  color: #a0adbf;
-}
-
-.voice-call.paused .orb-ring,
-.voice-call.paused .call-wave i,
+.voice-call.paused .ptt-spectrum i,
 .voice-call.paused .typing-caret,
 .voice-call.paused .thinking-dots i {
   animation-play-state: paused;
@@ -2559,167 +2646,27 @@ onBeforeUnmount(() => {
   transform: translateY(6px) scale(0.98);
 }
 
-.assistant-side {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-  padding-right: 2px;
-}
-
-.side-card {
-  padding: 16px;
-  border: 1px solid var(--sl-border);
-  border-radius: var(--sl-card-radius);
-  background: #fff;
-  box-shadow: 0 8px 24px rgba(23, 35, 59, 0.04);
-}
-
-.profile-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 16px;
-}
-
-.profile-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: linear-gradient(135deg, #3b6ef6, #38bdf8);
-}
-
-.profile-head strong {
-  display: block;
-  font-size: 14px;
-  color: #1b2b45;
-}
-
-.profile-head p {
-  margin: 3px 0 0;
-  font-size: 11px;
-  color: #8e9bad;
-}
-
-.capability-list {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.capability-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.cap-tag {
-  width: 38px;
-  height: 24px;
-  flex-shrink: 0;
-  border-radius: 7px;
-  display: grid;
-  place-items: center;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.4px;
-}
-
-.cap-tag.llm {
-  color: #3b6ef6;
-  background: #eaf1ff;
-}
-
-.cap-tag.asr {
-  color: #0f9f8f;
-  background: #e4f8f5;
-}
-
-.cap-tag.tts {
-  color: #c07a10;
-  background: #fff2db;
-}
-
-.capability-item strong {
-  display: block;
-  font-size: 12px;
-  color: #33435c;
-}
-
-.capability-item small {
-  display: block;
-  margin-top: 2px;
-  font-size: 10px;
-  color: #98a4b5;
-}
-
-.side-title {
-  margin-bottom: 11px;
-  font-size: 13px;
-  font-weight: 700;
-  color: #23334c;
-}
-
-.side-prompts {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.side-prompts button {
-  padding: 9px 11px;
-  border: 1px solid #e7edf6;
-  border-radius: 9px;
-  background: #fafbfd;
-  color: #536580;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-  transition: all 0.18s;
-}
-
-.side-prompts button:hover:not(:disabled) {
-  border-color: #b5c8ff;
-  background: #f2f6ff;
-  color: #2f61e8;
-}
-
-.side-prompts button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.prototype-note {
-  padding: 13px 14px;
-  border-radius: 14px;
-  background: #f0f5ff;
-  border: 1px solid #dce7ff;
-}
-
-.prototype-note strong {
-  display: block;
-  margin-bottom: 5px;
-  font-size: 12px;
-  color: #3b5c9f;
-}
-
-.prototype-note p {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.7;
-  color: #7084a4;
-}
-
-@media (max-width: 1100px) {
-  .assistant-page {
-    grid-template-columns: 1fr;
+@media (min-width: 701px) {
+  .voice-call {
+    justify-content: center;
+    justify-content: safe center;
+    padding: 20px 28px 16px;
   }
 
-  .assistant-side {
-    display: none;
+  .call-transcript {
+    flex: 0 0 auto;
+    width: min(760px, 100%);
+    height: clamp(220px, 34vh, 400px);
+    min-height: 0;
+    max-height: none;
+  }
+
+  .draft-dock.in-call {
+    width: min(760px, 100%);
+  }
+
+  .ptt-area {
+    margin-top: 12px;
   }
 }
 
@@ -2745,31 +2692,14 @@ onBeforeUnmount(() => {
   }
 
   .voice-call {
-    padding: 14px 12px 10px;
-  }
-
-  .call-orb {
-    width: 72px;
-    height: 72px;
-  }
-
-  .call-orb .el-icon {
-    font-size: 28px;
-  }
-
-  .call-stage h2 {
-    margin-top: 14px;
-    font-size: 18px;
-  }
-
-  .call-stage p {
-    font-size: 12px;
+    padding: 10px 10px 8px;
   }
 
   .call-transcript {
-    margin-top: 12px;
-    padding: 12px;
-    gap: 11px;
+    margin-top: 0;
+    padding: 10px;
+    gap: 10px;
+    max-height: min(420px, 55dvh);
   }
 
   .call-line {
@@ -2789,21 +2719,26 @@ onBeforeUnmount(() => {
     font-size: 11px;
   }
 
-  .call-wave {
-    height: 32px;
-    margin-top: 8px;
+  .ptt-area {
+    margin-top: 6px;
+    gap: 4px;
   }
 
-  .call-wave i:nth-child(n + 25) {
-    display: none;
+  .ptt-button {
+    width: 64px;
+    height: 64px;
   }
 
-  .call-controls {
-    margin-top: 12px;
+  .ptt-icon {
+    transform: translateY(-5px);
   }
 
-  .call-footnote {
-    margin-top: 8px;
+  .ptt-spectrum {
+    bottom: 8px;
+  }
+
+  .ptt-label {
+    font-size: 10px;
   }
 
   .dev-dock {
@@ -2840,33 +2775,46 @@ onBeforeUnmount(() => {
     width: 100%;
   }
 
-  .msg-tools {
-    gap: 8px;
+  .draft-dock {
+    padding: 6px 10px 7px;
   }
 
-  .mobile-prompts {
-    display: flex;
-    gap: 7px;
-    overflow-x: auto;
-    padding: 8px 12px;
-    border-top: 1px solid #eef2f7;
-    background: #fff;
-    scrollbar-width: none;
+  .draft-dock.in-call {
+    margin-top: 8px;
   }
 
-  .mobile-prompts::-webkit-scrollbar {
+  .draft-dock-head small {
     display: none;
   }
 
-  .mobile-prompts button {
-    flex-shrink: 0;
-    padding: 6px 10px;
-    border: 1px solid #dce7ff;
-    border-radius: 99px;
-    background: #f5f8ff;
-    color: #4564a1;
-    font-size: 11px;
-    cursor: pointer;
+  .draft-dock-list {
+    max-height: min(112px, 19dvh);
+  }
+
+  .draft-dock-item {
+    padding: 4px 6px;
+    gap: 6px;
+  }
+
+  .draft-dock-icon {
+    width: 26px;
+    height: 26px;
+    font-size: 14px;
+  }
+
+  .draft-dock-actions .el-button {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 10px;
+  }
+
+  .draft-dock-actions .el-button.is-circle {
+    width: 24px;
+    padding: 0;
+  }
+
+  .msg-tools {
+    gap: 8px;
   }
 
   .composer {

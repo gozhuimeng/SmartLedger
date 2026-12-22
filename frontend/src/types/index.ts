@@ -136,6 +136,11 @@ export interface AiChatResponse {
   savedBills: Bill[]
 }
 
+export interface AiDraftUpdate {
+  pendingBills: BillDraft[]
+  savedBills: Bill[]
+}
+
 export interface ChatHistoryMessage {
   id: number
   role: 'user' | 'assistant'

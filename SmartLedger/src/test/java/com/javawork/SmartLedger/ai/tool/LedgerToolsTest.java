@@ -121,6 +121,8 @@ class LedgerToolsTest {
 			.eq(Category::getType, 1));
 		LedgerTools tools = new LedgerTools(998L, this.statsService, this.billService, this.categoryMapper,
 				this.objectMapper, List.<BillDraftResponse>of(), null);
+		List<Integer> draftEvents = new ArrayList<>();
+		tools.setDraftChangeListener(() -> draftEvents.add(tools.getPendingBills().size()));
 
 		assertThat(tools.createBillDraft(food.getId(), 1, new BigDecimal("12.50"), "2026-12-22", "早餐"))
 			.contains("\"success\":true");
@@ -142,6 +144,7 @@ class LedgerToolsTest {
 		assertThat(tools.confirmBillDraft(null, null)).contains("\"success\":true");
 		assertThat(tools.getPendingBills()).isEmpty();
 		assertThat(tools.getSavedBills()).hasSize(2);
+		assertThat(draftEvents).containsExactly(1, 2, 1, 0);
 	}
 
 	private Category preset(String name, int type) {

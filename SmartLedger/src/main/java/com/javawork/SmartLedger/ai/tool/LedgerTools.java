@@ -58,6 +58,8 @@ public class LedgerTools {
 
 	private final List<BillResponse> savedBills = new ArrayList<>();
 
+	private Runnable draftChangeListener;
+
 	public LedgerTools(Long userId, StatsService statsService, BillService billService,
 			CategoryMapper categoryMapper, ObjectMapper objectMapper, BillDraftResponse initialDraft) {
 		this(userId, statsService, billService, categoryMapper, objectMapper,
@@ -79,6 +81,22 @@ public class LedgerTools {
 					this.pendingBills.add(draft);
 				}
 			}
+		}
+	}
+
+	public void setDraftChangeListener(Runnable listener) {
+		this.draftChangeListener = listener;
+	}
+
+	private void notifyDraftChanged() {
+		if (this.draftChangeListener == null) {
+			return;
+		}
+		try {
+			this.draftChangeListener.run();
+		}
+		catch (RuntimeException ignored) {
+			// 前端同步失败不能影响工具调用结果
 		}
 	}
 
@@ -253,6 +271,7 @@ public class LedgerTools {
 					amount.setScale(2, RoundingMode.HALF_UP), date, normalizedRemark, 2);
 			if (this.pendingBills.stream().noneMatch((existing) -> sameDraft(existing, draft))) {
 				this.pendingBills.add(draft);
+				notifyDraftChanged();
 			}
 			return toJson(Map.of("success", true, "draft", draftForModel(draft), "pendingCount",
 					this.pendingBills.size()));
@@ -329,6 +348,7 @@ public class LedgerTools {
 			BillDraftResponse updated = new BillDraftResponse(category.getId(), category.getName(), nextType,
 					nextAmount.setScale(2, RoundingMode.HALF_UP), nextDate, nextRemark, 2);
 			this.pendingBills.set(this.pendingBills.size() - 1, updated);
+			notifyDraftChanged();
 			return toJson(Map.of("success", true, "draft", draftForModel(updated), "pendingCount",
 					this.pendingBills.size()));
 		}
@@ -367,6 +387,7 @@ public class LedgerTools {
 				this.pendingBills.removeIf((existing) -> sameDraft(existing, draft));
 				savedForModel.add(billForModel(saved));
 			}
+			notifyDraftChanged();
 			return toJson(Map.of("success", true, "message", "草稿已保存为账单", "bills", savedForModel, "bill",
 					savedForModel.get(0), "pendingCount", this.pendingBills.size()));
 		}

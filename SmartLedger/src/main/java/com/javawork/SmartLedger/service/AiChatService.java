@@ -26,6 +26,7 @@ import com.javawork.SmartLedger.entity.AiChatSession;
 import com.javawork.SmartLedger.mapper.AiChatMessageMapper;
 import com.javawork.SmartLedger.mapper.CategoryMapper;
 import com.javawork.SmartLedger.vo.AiChatResponse;
+import com.javawork.SmartLedger.vo.AiDraftUpdate;
 import com.javawork.SmartLedger.vo.AiProgressEvent;
 import com.javawork.SmartLedger.vo.BillDraftResponse;
 import com.javawork.SmartLedger.vo.ChatHistoryPageResponse;
@@ -72,7 +73,7 @@ public class AiChatService {
 	}
 
 	public AiChatResponse chat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener) {
-		return doChat(userId, request, progressListener, null, false);
+		return doChat(userId, request, progressListener, null, false, null);
 	}
 
 	public ChatHistoryPageResponse historyPage(Long userId, String sessionId, int limit, Long beforeId) {
@@ -93,11 +94,16 @@ public class AiChatService {
 
 	public AiChatResponse chatStream(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
 			Consumer<String> tokenListener) {
-		return doChat(userId, request, progressListener, tokenListener, true);
+		return chatStream(userId, request, progressListener, tokenListener, null);
+	}
+
+	public AiChatResponse chatStream(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
+			Consumer<String> tokenListener, Consumer<AiDraftUpdate> draftListener) {
+		return doChat(userId, request, progressListener, tokenListener, true, draftListener);
 	}
 
 	private AiChatResponse doChat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
-			Consumer<String> tokenListener, boolean streaming) {
+			Consumer<String> tokenListener, boolean streaming, Consumer<AiDraftUpdate> draftListener) {
 		String sessionId = StringUtils.hasText(request.sessionId()) ? request.sessionId().trim()
 				: this.contextService.resolveAccountSessionId(userId);
 		String userMessage = request.message().trim();
@@ -121,6 +127,9 @@ public class AiChatService {
 			LedgerTools tools = new LedgerTools(userId, this.statsService, this.billService, this.categoryMapper,
 					this.objectMapper, pendingBills,
 					(event) -> notifyProgress(progressListener, event.stage(), event.message()));
+			if (draftListener != null) {
+				tools.setDraftChangeListener(() -> notifyDraftUpdate(draftListener, tools));
+			}
 
 			String reply;
 			try {
@@ -167,6 +176,15 @@ public class AiChatService {
 		}
 		finally {
 			sessionLock.unlock();
+		}
+	}
+
+	private void notifyDraftUpdate(Consumer<AiDraftUpdate> draftListener, LedgerTools tools) {
+		try {
+			draftListener.accept(new AiDraftUpdate(tools.getPendingBills(), tools.getSavedBills()));
+		}
+		catch (RuntimeException ignored) {
+			// 草稿状态推送失败不能中断模型流式输出或工具调用
 		}
 	}
 
