@@ -131,6 +131,7 @@ export const statsApi = {
 
 export interface AiChatStreamHandlers {
   onStatus?: (event: AiProgressEvent) => void
+  onToken?: (token: string) => void
 }
 
 export const aiApi = {
@@ -159,7 +160,10 @@ export const aiApi = {
       })
 
       if (!response.ok) {
-        let message = 'AI 服务暂时不可用，请稍后重试'
+        let message =
+          response.status >= 500
+            ? `后端服务暂时不可用（HTTP ${response.status}），请稍后重试`
+            : '请求失败，请稍后重试'
         let code = response.status
         try {
           const body = (await response.json()) as ApiResult<unknown>
@@ -202,6 +206,11 @@ export const aiApi = {
         if (eventName === 'status') {
           const event = parsed as AiProgressEvent
           if (event?.message) handlers.onStatus?.(event)
+        } else if (eventName === 'token') {
+          const event = parsed as { content?: string }
+          if (typeof event?.content === 'string' && event.content) {
+            handlers.onToken?.(event.content)
+          }
         } else if (eventName === 'done') {
           const result = parsed as ApiResult<AiChatResponse>
           if (result.code !== 0) {

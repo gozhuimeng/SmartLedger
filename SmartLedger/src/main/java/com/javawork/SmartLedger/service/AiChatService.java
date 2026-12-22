@@ -62,6 +62,16 @@ public class AiChatService {
 	}
 
 	public AiChatResponse chat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener) {
+		return doChat(userId, request, progressListener, null, false);
+	}
+
+	public AiChatResponse chatStream(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
+			Consumer<String> tokenListener) {
+		return doChat(userId, request, progressListener, tokenListener, true);
+	}
+
+	private AiChatResponse doChat(Long userId, AiChatRequest request, Consumer<AiProgressEvent> progressListener,
+			Consumer<String> tokenListener, boolean streaming) {
 		String sessionId = StringUtils.hasText(request.sessionId()) ? request.sessionId().trim()
 				: UUID.randomUUID().toString();
 		String userMessage = request.message().trim();
@@ -86,8 +96,21 @@ public class AiChatService {
 
 			String reply;
 			try {
-				ChatResponse response = this.contextService.callWithTools(promptMessages, tools);
-				reply = this.contextService.extractReply(response);
+				if (streaming) {
+					StringBuilder replyBuilder = new StringBuilder();
+					this.contextService.streamWithTools(promptMessages, tools).doOnNext((token) -> {
+						if (!StringUtils.hasText(token)) {
+							return;
+						}
+						replyBuilder.append(token);
+						notifyToken(tokenListener, token);
+					}).blockLast();
+					reply = replyBuilder.toString();
+				}
+				else {
+					ChatResponse response = this.contextService.callWithTools(promptMessages, tools);
+					reply = this.contextService.extractReply(response);
+				}
 			}
 			catch (Exception ex) {
 				log.error("AI chat request failed: {}", ex.getClass().getSimpleName() + ": " + ex.getMessage());
@@ -113,6 +136,18 @@ public class AiChatService {
 		}
 		finally {
 			sessionLock.unlock();
+		}
+	}
+
+	private void notifyToken(Consumer<String> tokenListener, String token) {
+		if (tokenListener == null) {
+			return;
+		}
+		try {
+			tokenListener.accept(token);
+		}
+		catch (RuntimeException ignored) {
+			// 客户端断开或 token 推送失败不能中断模型流式输出
 		}
 	}
 

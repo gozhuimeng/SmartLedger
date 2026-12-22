@@ -1,6 +1,7 @@
 package com.javawork.SmartLedger.controller;
 
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import jakarta.validation.Valid;
@@ -56,8 +57,7 @@ public class AiController {
 	}
 
 	/**
-	 * 阶段进度流：先推送 analyzing / tool / finalizing 阶段事件，结束后一次性返回最终完整回复。
-	 * 当前不是逐 token 的文本流式输出。
+	 * 流式响应：阶段进度通过 status 事件推送，模型回复正文通过 token 事件逐段推送，结束后通过 done 事件返回完整结果。
 	 */
 	@PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
 	public SseEmitter chatStream(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody AiChatRequest request) {
@@ -77,7 +77,14 @@ public class AiController {
 			}
 		};
 		try {
-			AiChatResponse response = this.aiChatService.chat(userId, request, listener);
+			AiChatResponse response = this.aiChatService.chatStream(userId, request, listener, (token) -> {
+				try {
+					sendEvent(emitter, "token", Map.of("content", token));
+				}
+				catch (Exception ignored) {
+					// 客户端断开或 token 发送失败时继续消费模型流，最终结果发送失败会结束连接
+				}
+			});
 			try {
 				sendEvent(emitter, "done", Result.ok(response));
 				emitter.complete();

@@ -28,6 +28,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
+import reactor.core.publisher.Flux;
 
 import com.javawork.SmartLedger.config.AiContextProperties;
 import com.javawork.SmartLedger.entity.AiChatMessage;
@@ -210,6 +211,10 @@ public class AiContextService {
 
 	public ChatResponse callWithTools(List<Message> messages, Object tool) {
 		return this.chatClient.prompt().messages(messages).tools(tool).call().chatResponse();
+	}
+
+	public Flux<String> streamWithTools(List<Message> messages, Object tool) {
+		return this.chatClient.prompt().messages(messages).tools(tool).stream().content();
 	}
 
 	public String extractReply(ChatResponse response) {

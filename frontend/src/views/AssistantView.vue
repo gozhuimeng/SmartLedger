@@ -79,6 +79,7 @@ const sessionId = ref(loadSessionId())
 const historyLoading = ref(false)
 const input = ref('')
 const sending = ref(false)
+const streamingText = ref('')
 const assistantStage = ref<'analyzing' | 'tool' | 'finalizing' | string>('analyzing')
 const assistantStageText = ref('正在分析你的问题…')
 const assistantStageDetail = computed(() => {
@@ -190,7 +191,10 @@ function toDraftPayload(draft: ChatDraft): BillDraftInput {
 
 async function requestChat(
   content: string,
-  onStatus?: (event: AiProgressEvent) => void,
+  handlers: {
+    onStatus?: (event: AiProgressEvent) => void
+    onToken?: (token: string) => void
+  } = {},
 ): Promise<AiChatResponse> {
   const pending = activePendingDraft()
   const response = await aiApi.chatStream(
@@ -199,7 +203,7 @@ async function requestChat(
       message: content,
       pendingBill: pending ? toDraftPayload(pending) : null,
     },
-    { onStatus },
+    handlers,
   )
   if (response.sessionId) sessionId.value = response.sessionId
   return response
@@ -250,6 +254,7 @@ async function sendChatTurn(
 ): Promise<AiChatResponse | null> {
   if (sending.value) return null
   sending.value = true
+  streamingText.value = ''
   assistantStage.value = 'analyzing'
   assistantStageText.value = options.confirmExpected ? '正在确认并记录账单…' : '正在分析你的问题…'
   messages.value.push({
@@ -262,13 +267,19 @@ async function sendChatTurn(
   scrollToBottom()
 
   try {
-    const response = await requestChat(content, (event) => {
-      assistantStage.value = event.stage
-      if (event.stage === 'analyzing' && options.confirmExpected) {
-        assistantStageText.value = '正在确认并记录账单…'
-      } else {
-        assistantStageText.value = event.message
-      }
+    const response = await requestChat(content, {
+      onStatus: (event) => {
+        assistantStage.value = event.stage
+        if (event.stage === 'analyzing' && options.confirmExpected) {
+          assistantStageText.value = '正在确认并记录账单…'
+        } else {
+          assistantStageText.value = event.message
+        }
+      },
+      onToken: (token) => {
+        streamingText.value += token
+        void scrollToBottom()
+      },
     })
     appendAssistantMessage(response)
     if (options.confirmExpected) {
@@ -284,6 +295,7 @@ async function sendChatTurn(
     if (options.restoreInput && source === 'text') input.value = content
     return null
   } finally {
+    streamingText.value = ''
     sending.value = false
     scrollToBottom()
   }
@@ -555,11 +567,13 @@ function runCallTurn() {
 
 async function requestCallTurn(text: string) {
   try {
-    const response = await requestChat(text, (event) => {
-      if (!callActive.value) return
-      callThinkingStage.value = event.stage === 'tool' ? 'tool' : 'analyzing'
-      callThinkingText.value = event.message
-      scrollCallTranscript()
+    const response = await requestChat(text, {
+      onStatus: (event) => {
+        if (!callActive.value) return
+        callThinkingStage.value = event.stage === 'tool' ? 'tool' : 'analyzing'
+        callThinkingText.value = event.message
+        scrollCallTranscript()
+      },
     })
     if (!callActive.value) {
       appendAssistantMessage(response)
@@ -875,7 +889,14 @@ onBeforeUnmount(() => {
             <el-icon><MagicStick /></el-icon>
           </div>
           <div class="msg-content">
-            <div class="msg-bubble stage-bubble" :class="assistantStage" role="status" aria-live="polite">
+            <div v-if="streamingText" class="msg-bubble streaming-bubble" role="status" aria-live="polite">
+              <p class="msg-text">{{ streamingText }}<i class="typing-caret"></i></p>
+              <div class="streaming-meta">
+                <span class="streaming-dots"><i></i><i></i><i></i></span>
+                <span>{{ assistantStage === 'finalizing' ? '回答生成完成，正在整理并保存…' : '正在逐字生成回复…' }}</span>
+              </div>
+            </div>
+            <div v-else class="msg-bubble stage-bubble" :class="assistantStage" role="status" aria-live="polite">
               <span class="stage-dots"><i></i><i></i><i></i></span>
               <div class="stage-copy">
                 <strong>{{ assistantStageText }}</strong>
@@ -951,7 +972,7 @@ onBeforeUnmount(() => {
 
         <div class="composer-hint">
           <span>Enter 发送 · Shift + Enter 换行</span>
-          <span>阶段进度实时更新 · 语音与播报暂为模拟</span>
+          <span>阶段进度与回复 token 实时更新 · 语音与播报暂为模拟</span>
         </div>
       </div>
       </template>
@@ -1112,7 +1133,7 @@ onBeforeUnmount(() => {
       <section class="prototype-note">
         <strong>接入说明</strong>
         <p>
-          对话、工具调用、草稿确认与会话历史已接入后端，分析/工具阶段进度实时推送；回复正文目前为完成后一次性返回，语音识别与播报暂为界面模拟。
+          对话、工具调用、草稿确认与会话历史已接入后端，分析/工具阶段进度与回复 token 均实时推送；语音识别与播报暂为界面模拟。
         </p>
       </section>
     </aside>
@@ -1591,6 +1612,51 @@ onBeforeUnmount(() => {
   font-size: 11px;
   line-height: 1.5;
   color: #8292ab;
+}
+
+.streaming-bubble {
+  padding: 12px 15px 10px;
+  border-color: #dbe6ff;
+  background: #fff;
+  min-width: min(280px, 100%);
+}
+
+.streaming-bubble .msg-text {
+  margin: 0;
+  min-height: 22px;
+}
+
+.streaming-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 9px;
+  padding-top: 7px;
+  border-top: 1px dashed #edf1f7;
+  font-size: 11px;
+  color: #8292ab;
+}
+
+.streaming-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.streaming-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #3b6ef6;
+  animation: typing 1.2s infinite ease-in-out;
+}
+
+.streaming-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.streaming-dots i:nth-child(3) {
+  animation-delay: 0.3s;
 }
 
 @keyframes typing {
